@@ -93,7 +93,7 @@ FileVault が有効な場合は再起動後に一度 Mac 本体でログイン�
 ## 既知の制約
 
 - **内部仕様への依存**: Claude Code の会話ログ（JSONL）、選択肢画面の tmux パース、Codex の rollout ファイル等、CLI の非公開仕様に依存しています。CLI のアップデートで表示が壊れることがあります
-- **API 課金**: セッション一覧の「要対応/他者待ち/完了」分類は `claude -p` を呼び出すため、少量の API / サブスクリプション利用が発生します。既定は Haiku で、`wait_classifier_model` により Sonnet などへ変更できます
+- **API 課金**: セッション一覧の「要対応/作業中/他者待ち/完了」分類と判断待ち一覧の要約は `claude -p` を呼び出すため、少量の API / サブスクリプション利用が発生します。既定は Sonnet で、`wait_classifier_model` により Haiku へ変更できます
 
 ## 表示言語
 

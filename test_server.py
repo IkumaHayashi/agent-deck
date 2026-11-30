@@ -4483,6 +4483,86 @@ class WaitClassifierTest(unittest.TestCase):
         self.assertEqual("完了", server.WAIT_CLASS_CACHE["/tmp/session.jsonl"]["label"])
 
 
+class DecisionQueueTest(unittest.TestCase):
+    def setUp(self):
+        server.WAIT_CLASS_CACHE.clear()
+        server.WAIT_CLASS_PENDING.clear()
+
+    def test_parses_json_status_and_ask(self):
+        answer = '```json\n{"status": "要対応", "ask": "PR #812 をマージするか"}\n```'
+        self.assertEqual(
+            ("要対応", "PR #812 をマージするか"), server.parse_wait_classifier(answer)
+        )
+
+    def test_ask_is_dropped_unless_action_needed(self):
+        answer = '{"status": "他者待ち", "ask": "レビューを待つ"}'
+        self.assertEqual(("他者待ち", ""), server.parse_wait_classifier(answer))
+
+    def test_falls_back_to_label_word(self):
+        self.assertEqual(("作業中", ""), server.parse_wait_classifier("作業中です"))
+
+    def test_detects_background_subagents_and_shells(self):
+        screen = (
+            "⏺ 総合レビューを起動しました。\n"
+            "auto mode on (shift+tab to cycle)  ·  2 shells  ·  ↓ to manage\n"
+            "⏺ main\n"
+            "◯  pr-reviewer 総合レビュー running\n"
+        )
+        self.assertEqual(
+            "シェル2件・サブエージェント1件", server.screen_background_work(screen)
+        )
+
+    def test_no_background_work(self):
+        screen = "⏺ 完了しました。\nauto mode on (shift+tab to cycle)\n"
+        self.assertEqual("", server.screen_background_work(screen))
+
+    def test_running_subagent_is_working_without_classifier(self):
+        item = {
+            "name": "agent-x",
+            "tool": "claude",
+            "running": False,
+            "log_path": "/tmp/none.jsonl",
+            "background_work": "サブエージェント1件",
+        }
+        with (
+            mock.patch.object(server, "pending_question", return_value=None),
+            mock.patch.object(server, "classify_wait") as classify,
+        ):
+            self.assertEqual(("作業中", "watch"), server.sidebar_status(item))
+        classify.assert_not_called()
+
+    def test_task_notification_is_not_treated_as_requester(self):
+        messages = [
+            {"role": "user", "text": "PR作ってレビューまで回して"},
+            {
+                "role": "user",
+                "text": "<task-notification><summary>Agent finished</summary>"
+                "</task-notification>",
+            },
+            {"role": "assistant", "text": "総合レビューを起動しました。"},
+        ]
+        with mock.patch.object(server, "session_messages", return_value=messages):
+            text = server.wait_classifier_context("/tmp/x.jsonl", "claude", "")
+        self.assertIn("システム通知（依頼主ではない）", text)
+        self.assertEqual(1, text.count("── 依頼主 ──"))
+        self.assertIn("裏で実行中の処理はない", text)
+
+    def test_dismissed_decision_returns_until_log_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "session.jsonl")
+            with open(log, "w") as target:
+                target.write("{}\n")
+            with mock.patch.object(
+                server, "DECISION_DISMISS_PATH", os.path.join(tmp, "dismissed.json")
+            ):
+                self.assertFalse(server.decision_dismissed(log))
+                server.dismiss_decision(log)
+                self.assertTrue(server.decision_dismissed(log))
+                with open(log, "a") as target:
+                    target.write('{"next": 1}\n')
+                self.assertFalse(server.decision_dismissed(log))
+
+
 class SessionActivityTest(unittest.TestCase):
     def activity(self, entries, tool="codex"):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl") as source:

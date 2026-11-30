@@ -123,7 +123,7 @@ def settings_config_from_form(fields, current=None):
         raise ValueError("差分の初期表示が不正です")
     updated["diff_open"] = diff_open
 
-    classifier = _form_value(fields, "wait_classifier_model", "haiku")
+    classifier = _form_value(fields, "wait_classifier_model", "sonnet")
     if classifier not in {"haiku", "sonnet"}:
         raise ValueError("分類モデルが不正です")
     updated["wait_classifier_model"] = classifier
@@ -511,13 +511,18 @@ CLAUDE_START_CACHE = {}
 # 繰り返さないよう、パス単位で保持する。
 REPO_LABEL_LOCK = threading.Lock()
 REPO_LABEL_CACHE = {}
-# 返事待ちセッションの「誰のアクション待ちか」分類。haiku 呼び出しは数秒かかるので
+# 返事待ちセッションの「誰のアクション待ちか」分類。LLM 呼び出しは数秒かかるので
 # バックグラウンドで実行し、(mtime, size) キーで結果をメモ化する。
+# 要対応のときは「依頼主が決めること」も1行で取り、判断待ち一覧に出す。
 WAIT_CLASS_LOCK = threading.Lock()
 WAIT_CLASS_CACHE = {}
 WAIT_CLASS_PENDING = set()
 WAIT_CLASS_RETRY = 120  # 分類失敗時に再試行するまでの秒数
-WAIT_CLASS_MODEL = CONFIG.get("wait_classifier_model", "haiku")
+WAIT_CLASS_MODEL = CONFIG.get("wait_classifier_model", "sonnet")
+WAIT_CLASS_LABELS = ("要対応", "作業中", "他者待ち", "完了")
+# 判断待ち一覧で「済」にした会話。ログが変わる（次の発言がある）まで要対応から外す。
+DECISION_DISMISS_PATH = os.path.join(DATA_DIR, "decision-dismissed.json")
+DECISION_DISMISS_LOCK = threading.Lock()
 DIFF_OPEN = CONFIG.get("diff_open", CONFIG.get("pr_diff_open", "never"))
 if DIFF_OPEN not in {"auto", "always", "never"}:
     DIFF_OPEN = "never"
@@ -1441,6 +1446,40 @@ def screen_background_label(screen):
     )
 
 
+def screen_background_work(screen):
+    """アイドル中も裏で動いているシェル・サブエージェント・Monitor を短く返す。
+
+    Claude Code は入力欄の下に「· 1 monitor」「· 2 shells」のような常駐表示と、
+    「◯ <エージェント名> … running」の行を出す。入力待ちと両立するので
+    ステータスは上書きせず、分類の手がかりとしてだけ使う。
+    """
+    lines = screen.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    tail = lines[-14:]
+    joined = "\n".join(tail)
+    parts = []
+    names = {
+        "monitor": "Monitor",
+        "shell": "シェル",
+        "bash": "シェル",
+        "background task": "バックグラウンドタスク",
+        "local agent": "サブエージェント",
+        "agent": "サブエージェント",
+    }
+    for count, kind in re.findall(
+        r"\b(\d+)\s+(monitor|shell|bash|background task|local agent|agent)(?:e?s)?\b",
+        joined,
+    ):
+        label = f"{names[kind]}{count}件"
+        if label not in parts:
+            parts.append(label)
+    agents = sum(1 for line in tail if re.match(r"^\s*◯\s+\S.*\brunning\s*$", line))
+    if agents and not any(part.startswith("サブエージェント") for part in parts):
+        parts.append(f"サブエージェント{agents}件")
+    return "・".join(parts)
+
+
 def codex_update_status(screen, tool):
     """CLI自身の更新出力を拾う。再起動後の古い更新履歴は無視する。"""
     if tool != "codex":
@@ -1961,7 +2000,7 @@ def session_activity(name, path, tool):
     return log_activity(path, tool)
 
 
-def wait_classifier_context(path, tool):
+def wait_classifier_context(path, tool, background_work=""):
     """分類用に、直近の会話（依頼主の指示を含む数往復）を返す。
 
     最後の発言だけだと「待機していて」等の依頼主の指示が落ちて、
@@ -1974,50 +2013,102 @@ def wait_classifier_context(path, tool):
     labels = {"user": "依頼主", "assistant": "アシスタント"}
     lines = []
     for index, item in enumerate(messages):
+        # サブエージェントの完了通知や他セッションからの報告は user 扱いで記録されるが、
+        # 依頼主の発言ではない。混ぜると依頼主とのやり取りに見えて要対応に倒れる。
+        if item["role"] == "user" and re.match(
+            r"\s*<(?:task-notification|agent-message)\b", item["text"]
+        ):
+            text = re.sub(r"<[^>]+>", " ", item["text"])
+            lines.append(
+                f"── システム通知（依頼主ではない） ──\n{' '.join(text.split())[-400:]}"
+            )
+            continue
         # 判定の主対象である最後の発言は厚めに、それ以前は文脈用に短く残す
         budget = 3000 if index == len(messages) - 1 else 500
         lines.append(f"── {labels[item['role']]} ──\n{item['text'][-budget:]}")
+    lines.append(
+        "── 画面の状態 ──\n"
+        + (
+            f"裏で実行中: {background_work}"
+            if background_work
+            else "裏で実行中の処理はない"
+        )
+    )
     return "\n".join(lines)
 
 
-def run_wait_classifier(path, tool, key):
-    """haiku で最終発言を分類してキャッシュに入れる（バックグラウンド実行）。"""
-    label = ""
-    try:
-        text = wait_classifier_context(path, tool)
-        if text:
-            prompt = (
-                "以下はAIコーディングセッションの直近のやり取りで、最後はアシスタント発言。"
-                "セッションは停止しており、次の入力を待っている。"
-                "最後の発言がいま誰のアクション待ちかを次の3つから1語だけで答えよ。\n"
-                "- 要対応: 作業を進めるために依頼主の回答（質問・確認・選択・判断）が必要。"
-                "または、アシスタントが次に行う作業を宣言したまま、その結果を報告せず停止している\n"
-                "- 他者待ち: 第三者のレビュー・返信・CI・指定時刻やスケジュール起動など、"
-                "依頼主以外の外部イベントを待っている\n"
-                "- 完了: 作業完了・結果の報告のみで、追加の入力を明示的に求めていない\n"
-                "依頼主の直前の指示（待機依頼・時刻指定など）を踏まえて判定すること。"
-                "外部イベント待ちの本筋に添えた「必要なら教えて」程度の補足は要対応にしない。\n"
-                "出力は「要対応」「他者待ち」「完了」のいずれか1語のみ。\n"
-                "---\n" + text
+WAIT_CLASS_PROMPT = """以下はAIコーディングセッションの直近のやり取りで、最後はアシスタント発言。
+セッションは入力欄で止まっている。いま誰が次に動く番かを判定せよ。
+
+status は次の4つのどれか:
+- 要対応: 依頼主が何かを決める・答える・実行する必要がある。質問・確認・選択肢の提示、
+  「〜してよいか」「〜をお願いします」「! で〜を実行して」等の依頼、承認やログイン操作の依頼。
+  提案や調査結果で止まっていて、依頼主が進め方を決めないと先へ進めない場合も含む。
+- 作業中: アシスタント自身がまだ作業を続けている。裏でシェル・サブエージェント・集計が
+  実行中で、終わったら報告すると言っている等。
+- 他者待ち: 第三者のレビュー・返信・CI・デプロイ・指定時刻やスケジュール起動など、
+  依頼主以外の外部イベントを待っている（監視・定期確認中を含む）。
+- 完了: 作業完了・結果の報告だけで、依頼主に何も求めていない。
+
+判定の注意:
+- 依頼主の直前の指示（「監視しといて」「待機して」「〜時にやる」等）を踏まえる。
+- 外部イベント待ちや完了報告に添えた「必要なら教えて」程度の補足は要対応にしない。
+- 「画面の状態」に裏で実行中の処理があり、最後の発言がその結果待ちなら作業中。
+
+ask は status が要対応のときだけ、依頼主が決めること・やることを40字以内の1文で書く。
+PR・issue番号や対象名を具体的に入れ、「〜するか」「〜を実行」の形にする。それ以外は空文字。
+
+出力はJSON1行のみ: {"status": "...", "ask": "..."}
+---
+"""
+
+
+def parse_wait_classifier(answer):
+    """分類モデルの出力から (status, ask) を取り出す。JSON が壊れていても語で拾う。"""
+    match = re.search(r"\{.*\}", answer, re.S)
+    if match:
+        try:
+            data = json.loads(match.group(0))
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and data.get("status") in WAIT_CLASS_LABELS:
+            ask = (
+                str(data.get("ask") or "").strip() if data["status"] == "要対応" else ""
             )
+            return data["status"], ask[:120]
+    label = next((name for name in WAIT_CLASS_LABELS if name in answer), "")
+    return label, ""
+
+
+def run_wait_classifier(path, tool, key, background_work=""):
+    """最終発言を分類してキャッシュに入れる（バックグラウンド実行）。"""
+    label = ask = ""
+    try:
+        text = wait_classifier_context(path, tool, background_work)
+        if text:
             # cwd をホーム外にして、-p のログが「最近の会話を再開」に混ざらないようにする
             result = subprocess.run(
-                [CLAUDE_BIN, "-p", "--model", WAIT_CLASS_MODEL, prompt],
+                [
+                    CLAUDE_BIN,
+                    "-p",
+                    "--model",
+                    WAIT_CLASS_MODEL,
+                    WAIT_CLASS_PROMPT + text,
+                ],
                 capture_output=True,
                 text=True,
-                timeout=90,
+                timeout=120,
                 cwd="/tmp",
             )
             answer = result.stdout.strip() if result.returncode == 0 else ""
-            label = next(
-                (name for name in ("要対応", "他者待ち", "完了") if name in answer), ""
-            )
+            label, ask = parse_wait_classifier(answer)
     except (OSError, subprocess.SubprocessError):
         pass
     with WAIT_CLASS_LOCK:
         WAIT_CLASS_CACHE[path] = {
             "key": key,
             "label": label,
+            "ask": ask,
             "retry": 0 if label else time.time() + WAIT_CLASS_RETRY,
         }
         for old in list(WAIT_CLASS_CACHE)[: len(WAIT_CLASS_CACHE) - LOG_META_LIMIT]:
@@ -2025,7 +2116,15 @@ def run_wait_classifier(path, tool, key):
         WAIT_CLASS_PENDING.discard(path)
 
 
-def classify_wait(path, tool):
+def wait_class_key(path, tool, background_work=""):
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (stat.st_mtime, stat.st_size, tool, background_work)
+
+
+def classify_wait(path, tool, background_work=""):
     """返事待ちセッションのラベルを返す。未分類の間は空文字。
 
     分類には数秒かかるため、この関数は待たずに裏へ投げて即返す。
@@ -2033,11 +2132,9 @@ def classify_wait(path, tool):
     """
     if not path:
         return ""
-    try:
-        stat = os.stat(path)
-    except OSError:
+    key = wait_class_key(path, tool, background_work)
+    if key is None:
         return ""
-    key = (stat.st_mtime, stat.st_size, tool)
     with WAIT_CLASS_LOCK:
         cached = WAIT_CLASS_CACHE.get(path)
         if cached and cached["key"] == key:
@@ -2047,9 +2144,73 @@ def classify_wait(path, tool):
             return cached["label"] if cached else ""
         WAIT_CLASS_PENDING.add(path)
     threading.Thread(
-        target=run_wait_classifier, args=(path, tool, key), daemon=True
+        target=run_wait_classifier,
+        args=(path, tool, key, background_work),
+        daemon=True,
     ).start()
     return cached["label"] if cached else ""
+
+
+def wait_class_ask(path):
+    """要対応の会話について、依頼主が決めること（分類時に取ったもの）を返す。"""
+    with WAIT_CLASS_LOCK:
+        cached = WAIT_CLASS_CACHE.get(path) or {}
+    return cached.get("ask", "")
+
+
+def _log_stamp(path):
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return ""
+    return f"{stat.st_mtime}:{stat.st_size}"
+
+
+def load_decision_dismissed():
+    try:
+        with open(DECISION_DISMISS_PATH, encoding="utf-8") as source:
+            data = json.load(source)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def decision_dismissed(path):
+    """判断待ち一覧で「済」にしたあと、会話が進んでいなければ真。"""
+    if not path:
+        return False
+    with DECISION_DISMISS_LOCK:
+        stamp = load_decision_dismissed().get(path)
+    return bool(stamp) and stamp == _log_stamp(path)
+
+
+def dismiss_decision(path):
+    """いまの会話の状態を「済」として記録する。古い記録は消えた会話から掃除する。"""
+    stamp = _log_stamp(path)
+    if not stamp:
+        raise ValueError("会話ログが見つかりません")
+    with DECISION_DISMISS_LOCK:
+        data = {
+            key: value
+            for key, value in load_decision_dismissed().items()
+            if os.path.exists(key)
+        }
+        data[path] = stamp
+        os.makedirs(os.path.dirname(DECISION_DISMISS_PATH), exist_ok=True)
+        tmp = DECISION_DISMISS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as target:
+            json.dump(data, target, ensure_ascii=False)
+        os.replace(tmp, DECISION_DISMISS_PATH)
+
+
+def decision_summary(item, status_class):
+    """判断待ち一覧に出す1行。選択待ちは質問文、要対応は分類時に取った内容。"""
+    if status_class == "ask":
+        question = pending_question(item["name"], item["tool"]) or {}
+        return " ".join(str(question.get("question") or "").split())[:160]
+    if status_class == "need":
+        return wait_class_ask(item.get("log_path"))
+    return ""
 
 
 def sidebar_status(item):
@@ -2070,9 +2231,18 @@ def sidebar_status(item):
         return "選択待ち", "ask"
     if item.get("background"):
         return item["background"], "watch"
-    label = classify_wait(item.get("log_path"), item["tool"])
+    background_work = item.get("background_work", "")
+    # サブエージェントが裏で動いている間は、終わると本体が自動で再開する。
+    # 依頼主の番ではないので、LLM に聞かずに作業中とする。
+    if "サブエージェント" in background_work:
+        return "作業中", "watch"
+    label = classify_wait(item.get("log_path"), item["tool"], background_work)
     if label == "要対応":
+        if decision_dismissed(item.get("log_path")):
+            return "対応済み", "done"
         return "要対応", "need"
+    if label == "作業中":
+        return "作業中", "watch"
     if label == "他者待ち":
         return "他者待ち", "blocked"
     if label == "完了":
@@ -4883,6 +5053,9 @@ def load_managed_sessions(persist=True):
                     "running": running,
                     "cli_update": codex_update_status(screen, tool or parts[3]),
                     "background": "" if running else screen_background_label(screen),
+                    "background_work": ""
+                    if running
+                    else screen_background_work(screen),
                     "model": current_model(parts[0], exact, agent),
                     "restore_model": restore_model,
                     "context": exact.get("context") if exact else None,
@@ -5279,6 +5452,9 @@ def build_sidebar(active, language="ja"):
         '<div id="global-search-status" aria-live="polite"></div>'
         '<div id="global-search-results" hidden></div>'
     )
+    if not active:
+        # 一覧ページだけ、判断待ちを1行ずつまとめて上に出す（中身はJSが描く）
+        sidebar += '<section id="decision-queue" aria-live="polite" hidden></section>'
     sidebar += (
         '<label class="filter-toggle"><input type="checkbox" id="filter-need">'
         f"{translate('要対応のみ表示', language)}</label>"
@@ -6028,6 +6204,28 @@ SIDEBAR_CSS = r"""
   .st-blocked { color: #8b949e; }
   .st-done { color: #3fb950; }
   @keyframes activity-pulse { 0%, 100% { opacity: .3; } 50% { opacity: 1; } }
+  /* 判断待ち一覧。各行は「何を決めるか」の1行と、要対応だけ「済」ボタン */
+  #decision-queue { margin: 4px 0 12px; padding: 10px; border: 1px solid #f8514966;
+    border-radius: 10px; background: #f851490d; }
+  #decision-queue h2 { margin: 0 0 6px; font-size: .86rem; color: #f0a8a4; }
+  #decision-queue .dq-row { display: flex; align-items: flex-start; gap: 6px;
+    padding: 7px 0; border-top: 1px solid #30363d; }
+  #decision-queue .dq-row:first-of-type { border-top: 0; }
+  #decision-queue a.dq-link { min-width: 0; flex: 1; margin: 0; padding: 0; border: 0;
+    background: none; color: inherit; text-decoration: none; }
+  #decision-queue a.dq-link:hover .dq-ask { color: #b6d7ff; }
+  #decision-queue .dq-meta { display: flex; align-items: center; gap: 6px;
+    color: #8b949e; font-size: .72rem; }
+  #decision-queue .dq-meta .st { margin-left: 0; }
+  #decision-queue .dq-meta .dq-dir { min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; }
+  #decision-queue .dq-ask { display: block; margin-top: 3px; font-size: .84rem;
+    line-height: 1.4; overflow-wrap: anywhere; }
+  #decision-queue .dq-ask.pending { color: #8b949e; }
+  #decision-queue .dq-done { flex: 0 0 auto; padding: 4px 9px; border: 1px solid #484f58;
+    border-radius: 7px; background: transparent; color: #8b949e; font: inherit;
+    font-size: .74rem; cursor: pointer; }
+  #decision-queue .dq-done:hover { color: #e6edf3; border-color: #8b949e; }
   aside .filter-toggle { display: flex; align-items: center; gap: 6px; margin: 2px 0 8px;
     color: #8b949e; font-size: .85rem; cursor: pointer; user-select: none; }
   aside .filter-toggle input { accent-color: #f85149; }
@@ -6781,6 +6979,65 @@ SIDEBAR_JS = r"""
     group.append(head, list);
     return group;
   }
+  // 判断待ち一覧（一覧ページのみ）。要対応と選択待ちを古い順に並べる。
+  const decisionQueue = document.getElementById("decision-queue");
+  function renderDecisionQueue(items) {
+    if (!decisionQueue) return;
+    const pending = items.filter(item => item.status_class === "need" || item.status_class === "ask")
+      .sort((a, b) => a.name.localeCompare(b.name));
+    decisionQueue.hidden = !pending.length;
+    if (!pending.length) { decisionQueue.replaceChildren(); return; }
+    const heading = document.createElement("h2");
+    heading.textContent = "判断待ち（{n}件）".replace("{n}", pending.length);
+    const rows = pending.map(item => {
+      const row = document.createElement("div");
+      row.className = "dq-row";
+      const link = document.createElement("a");
+      link.className = "dq-link";
+      link.href = "/terminal?session=" + encodeURIComponent(item.name);
+      const meta = document.createElement("span");
+      meta.className = "dq-meta";
+      const badge = document.createElement("span");
+      badge.className = "st st-" + item.status_class;
+      badge.textContent = item.status;
+      const dir = document.createElement("span");
+      dir.className = "dq-dir";
+      const githubItem = item.github_item && item.github_item.number
+        ? (item.github_item.kind === "issue" ? " #" : " PR #") + item.github_item.number : "";
+      dir.textContent = (item.dir || "") + githubItem;
+      meta.append(badge, dir);
+      const ask = document.createElement("span");
+      ask.className = "dq-ask";
+      if (item.decision) {
+        ask.textContent = item.decision;
+      } else {
+        ask.classList.add("pending");
+        ask.textContent = (item.note || item.summary || "").slice(0, 80) || "内容を要約中…";
+      }
+      link.append(meta, ask);
+      row.append(link);
+      if (item.status_class === "need") {
+        const done = document.createElement("button");
+        done.type = "button";
+        done.className = "dq-done";
+        done.textContent = "対応済み";
+        done.title = done.ariaLabel = "対応済みにする（次の発言まで一覧から外す）";
+        done.addEventListener("click", async () => {
+          done.disabled = true;
+          try {
+            const response = await fetch(
+              "/api/sessions/" + encodeURIComponent(item.name) + "/decision", {method: "POST"});
+            if (!response.ok) throw new Error();
+            row.remove();
+            await refreshSidebar();
+          } catch (error) { done.disabled = false; }
+        });
+        row.append(done);
+      }
+      return row;
+    });
+    decisionQueue.replaceChildren(heading, ...rows);
+  }
   async function refreshSidebar() {
     try {
       const response = await fetch("/api/sidebar");
@@ -6792,6 +7049,7 @@ SIDEBAR_JS = r"""
         location.reload();
         return;
       }
+      renderDecisionQueue(data.items);
       // メニュー操作中とドラッグ中はカードを差し替えない。
       if (!positionMenu.hidden || projectDragPending || draggedProject) return;
       // 手動配置だけを優先し、各グループ内ではAPIの順序を保つ。
@@ -6827,6 +7085,7 @@ SIDEBAR_JS = r"""
     } catch (error) { /* サイドバーは更新失敗しても本体に影響させない */ }
   }
   setInterval(refreshSidebar, 5000);
+  if (decisionQueue) refreshSidebar();
   // 最新Releaseがある場合だけ更新ボタンを表示する。
   const updateButton = document.getElementById("app-update");
   const updateStatus = document.getElementById("update-status");
@@ -9306,7 +9565,7 @@ def render_settings(language="ja"):
         return html.escape("\n".join(str(item) for item in raw))
 
     diff_open = config.get("diff_open", config.get("pr_diff_open", "never"))
-    classifier = config.get("wait_classifier_model", "haiku")
+    classifier = config.get("wait_classifier_model", "sonnet")
     return localize_source(load_template("settings.html"), language).format(
         language=language,
         favicon_version=urllib.parse.quote(VERSION),
@@ -9913,6 +10172,7 @@ class Handler(BaseHTTPRequestHandler):
                         "position": session_position(entry),
                         "github_item": entry.get("github_item", {}),
                         "artifacts": entry.get("artifacts", []),
+                        "decision": decision_summary(entry, status_class),
                     }
                 )
             return self._json({"items": items, "boot": BOOT_ID})
@@ -10251,7 +10511,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._json({"error": str(exc)}, 500)
         match = re.fullmatch(
-            r"/api/sessions/(agent-[A-Za-z0-9_.-]+)/(input|key|kill|restart|handoff|answer|model|shell|note|pin|position|pull-request)",
+            r"/api/sessions/(agent-[A-Za-z0-9_.-]+)/(input|key|kill|restart|handoff|answer|model|shell|note|pin|position|pull-request|decision)",
             self.path,
         )
         if match:
@@ -10298,6 +10558,14 @@ class Handler(BaseHTTPRequestHandler):
                     update_registered_session(session, note=value)
                     invalidate_session_cache()
                     return self._json({"ok": True, "note": value})
+                elif action == "decision":
+                    # 判断待ち一覧の「済」。次の発言までは要対応から外す。
+                    item = next(
+                        item for item in managed_sessions() if item["name"] == session
+                    )
+                    dismiss_decision(item.get("log_path", ""))
+                    invalidate_session_cache()
+                    return self._json({"ok": True})
                 elif action == "pin":
                     pinned = qs.get("pinned", ["0"])[0] == "1"
                     position = "top" if pinned else "normal"

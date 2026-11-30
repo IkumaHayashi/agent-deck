@@ -430,5 +430,10 @@
   "Codexを更新中": "Updating Codex",
   "Codex本体を更新しています。完了するまでメッセージには応答できません。": "Codex is being updated and cannot respond to messages until it finishes.",
   "再起動して会話を再開": "Restart and resume conversation",
-  "このプロジェクトで新規起動": "New session in this project"
+  "このプロジェクトで新規起動": "New session in this project",
+  "判断待ち（{n}件）": "Decisions needed ({n})",
+  "対応済みにする（次の発言まで一覧から外す）": "Mark as handled (hidden until the next message)",
+  "対応済み": "Handled",
+  "作業中": "Working",
+  "内容を要約中…": "Summarizing…"
 }
