@@ -2064,20 +2064,36 @@ PR・issue番号や対象名を具体的に入れ、「〜するか」「〜を�
 
 
 def parse_wait_classifier(answer):
-    """分類モデルの出力から (status, ask) を取り出す。JSON が壊れていても語で拾う。"""
+    """分類モデルの出力から (status, ask) を取り出す。
+
+    JSON の末尾が壊れて返ることがある（`"ask": "…", "}` など）ので、
+    パースに失敗したら項目ごとに正規表現で拾い、それも無ければ語で拾う。
+    """
+    status = ask = ""
     match = re.search(r"\{.*\}", answer, re.S)
+    data = None
     if match:
         try:
             data = json.loads(match.group(0))
         except ValueError:
             data = None
-        if isinstance(data, dict) and data.get("status") in WAIT_CLASS_LABELS:
-            ask = (
-                str(data.get("ask") or "").strip() if data["status"] == "要対応" else ""
-            )
-            return data["status"], ask[:120]
-    label = next((name for name in WAIT_CLASS_LABELS if name in answer), "")
-    return label, ""
+    if isinstance(data, dict):
+        status = str(data.get("status") or "")
+        ask = str(data.get("ask") or "")
+    else:
+        found = re.search(r'"status"\s*:\s*"([^"]*)"', answer)
+        status = found.group(1) if found else ""
+        found = re.search(r'"ask"\s*:\s*"((?:[^"\\]|\\.)*)"', answer)
+        if found:
+            try:
+                ask = json.loads('"' + found.group(1) + '"')
+            except ValueError:
+                ask = found.group(1)
+    if status not in WAIT_CLASS_LABELS:
+        status = next((name for name in WAIT_CLASS_LABELS if name in answer), "")
+        ask = ""
+    ask = ask.strip() if status == "要対応" else ""
+    return status, ask[:120]
 
 
 def run_wait_classifier(path, tool, key, background_work=""):

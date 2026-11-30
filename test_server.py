@@ -4498,6 +4498,13 @@ class DecisionQueueTest(unittest.TestCase):
         answer = '{"status": "他者待ち", "ask": "レビューを待つ"}'
         self.assertEqual(("他者待ち", ""), server.parse_wait_classifier(answer))
 
+    def test_parses_broken_json_fields(self):
+        answer = '{"status": "要対応", "ask": "人身傷害を車外まで広げるか決める", "}'
+        self.assertEqual(
+            ("要対応", "人身傷害を車外まで広げるか決める"),
+            server.parse_wait_classifier(answer),
+        )
+
     def test_falls_back_to_label_word(self):
         self.assertEqual(("作業中", ""), server.parse_wait_classifier("作業中です"))
 
