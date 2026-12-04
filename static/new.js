@@ -294,19 +294,53 @@
     promptBox.value += prefix + "添付画像: " + data.path + "\n";
     promptStatus.textContent = "画像を添付しました";
   }
+  function uploadLaunchFile(file) {
+    if (file.size > 1024 * 1024 * 1024) throw new Error("ファイルは1GBまでです");
+    promptStatus.textContent = "ファイルをアップロード中...";
+    // 動画は数百MBになるので、fetch ではなく XHR で送って進み具合を出す
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/launch/file");
+      xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name || ""));
+      xhr.upload.onprogress = function (event) {
+        if (event.lengthComputable && event.total > 1024 * 1024)
+          promptStatus.textContent = "ファイルをアップロード中... " + Math.floor(event.loaded / event.total * 100) + "%";
+      };
+      xhr.onload = function () {
+        var data = {};
+        try { data = JSON.parse(xhr.responseText); } catch (error) {}
+        if (xhr.status < 200 || xhr.status >= 300)
+          return reject(new Error(data.error || "ファイルのアップロードに失敗しました"));
+        var prefix = promptBox.value && !promptBox.value.endsWith("\n") ? "\n" : "";
+        promptBox.value += prefix + "添付ファイル: " + data.path + "\n";
+        promptStatus.textContent = "ファイルを添付しました";
+        resolve();
+      };
+      xhr.onerror = function () { reject(new Error("ファイルのアップロードに失敗しました")); };
+      xhr.send(file);
+    });
+  }
+  function isImageFile(file) {
+    return (file.type || "").indexOf("image/") === 0 || /\.(?:png|jpe?g|gif|webp)$/i.test(file.name || "");
+  }
+  // 画像は Claude に画像として読ませる。動画などそれ以外はパスを渡して読ませる
   async function uploadLaunchImages(files) {
     try {
-      for (var i = 0; i < files.length; i++) await uploadLaunchImage(files[i]);
+      for (var i = 0; i < files.length; i++) {
+        if (isImageFile(files[i])) await uploadLaunchImage(files[i]);
+        else await uploadLaunchFile(files[i]);
+      }
     } catch (error) { promptStatus.textContent = "❌ " + error.message; }
   }
-  // スマホはペーストできないので、📎 から写真・カメラ・ファイルを選ばせる
+  // スマホはペーストできないので、📎 から写真・動画・カメラ・ファイルを選ばせる
   var promptImagePicker = document.getElementById("prompt-image-picker");
   document.getElementById("prompt-attach").addEventListener("click", function () {
     promptImagePicker.click();
   });
   promptImagePicker.addEventListener("change", async function () {
     var files = Array.from(promptImagePicker.files || []);
-    promptImagePicker.value = "";  // 同じ画像を続けて選び直せるようにする
+    promptImagePicker.value = "";  // 同じファイルを続けて選び直せるようにする
     if (files.length) await uploadLaunchImages(files);
   });
   promptBox.addEventListener("paste", async function (event) {
