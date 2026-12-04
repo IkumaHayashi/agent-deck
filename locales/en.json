@@ -274,7 +274,6 @@
   "画像は15MBまでです": "Images must be 15 MB or smaller",
   "画像をアップロード中...": "Uploading image...",
   "画像のアップロードに失敗しました": "Could not upload the image",
-  "ファイルは15MBまでです": "Files must be 15 MB or smaller",
   "ファイルをアップロード中...": "Uploading file...",
   "ファイルのアップロードに失敗しました": "Could not upload the file",
   "ファイルを添付しました": "File attached",
@@ -316,7 +315,6 @@
   "通常": "Standard",
   "⚠️ バイパス": "⚠️ Bypass",
   "最初のプロンプト（任意）": "Initial prompt (optional)",
-  "起動時に渡す指示。📎 から画像を添付できます": "Instructions passed at launch. Attach images with 📎",
   "画像を添付": "Attach image",
   "プロジェクト": "Projects",
   "Issue / PRから起動": "Launch from an issue or PR",
@@ -430,5 +428,9 @@
   "Codexを更新中": "Updating Codex",
   "Codex本体を更新しています。完了するまでメッセージには応答できません。": "Codex is being updated and cannot respond to messages until it finishes.",
   "再起動して会話を再開": "Restart and resume conversation",
-  "このプロジェクトで新規起動": "New session in this project"
+  "このプロジェクトで新規起動": "New session in this project",
+  "ファイルは1GBまでです": "Files must be 1 GB or smaller",
+  "アップロードが途中で切れました": "The upload was interrupted",
+  "起動時に渡す指示。📎 から画像・動画を添付できます": "Instructions passed at launch. Attach images or videos with 📎",
+  "画像・動画を添付": "Attach image or video"
 }
