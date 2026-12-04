@@ -44,8 +44,8 @@
   "_diff_open": "セッション画面でデフォルトブランチとの差分を初期表示する条件。auto=取得できた場合、always=常に、never=常に閉じる",
   "diff_open": "never",
 
-  "_wait_classifier_model": "返事待ちセッションを「要対応・他者待ち・完了」に分類する Claude モデル（既定 haiku。精度を比較する場合は sonnet）",
-  "wait_classifier_model": "haiku",
+  "_wait_classifier_model": "返事待ちセッションを「要対応・作業中・他者待ち・完了」に分類し、判断待ち一覧の1行を作る Claude モデル（既定 sonnet。速さ優先なら haiku）",
+  "wait_classifier_model": "sonnet",
 
   "_models": "モデル選択肢の上書き。[値, 表示ラベル] の配列。Codexは未指定ならCLIの利用可能モデルへ自動追従",
   "models": {
