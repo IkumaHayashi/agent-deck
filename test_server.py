@@ -1472,6 +1472,29 @@ class FrontendTemplateTest(unittest.TestCase):
         redirect.assert_not_called()
         self.assertIn("セッション一覧 - Agent Deck", page.call_args.args[0])
 
+    def test_decisions_page_shows_only_decision_queue(self):
+        handler = object.__new__(server.Handler)
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.path = "/decisions"
+        handler.headers = {}
+        with (
+            mock.patch.object(server, "managed_sessions", return_value=[]),
+            mock.patch.object(handler, "_page") as page,
+        ):
+            handler.do_GET()
+
+        body = page.call_args.args[0]
+        self.assertIn("判断待ち - Agent Deck", body)
+        self.assertIn('<body class="decisions-view">', body)
+        self.assertIn('id="decision-queue"', body)
+        self.assertIn('class="decisions-back" href="/"', body)
+        # SPの一覧では見出しだけ出し、行は /decisions で見る
+        self.assertIn('headingLink.href = "/decisions"', server.SIDEBAR_JS)
+        self.assertIn(
+            "body:not(.decisions-view) #decision-queue .dq-row { display: none; }",
+            server.SIDEBAR_CSS,
+        )
+
     def test_startup_question_is_not_hidden_by_empty_conversation(self):
         self.assertIn(
             "if (!messages.length && !activity && !question && !auth)",

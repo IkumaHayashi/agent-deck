@@ -435,5 +435,9 @@
   "対応済みにする（次の発言まで一覧から外す）": "Mark as handled (hidden until the next message)",
   "対応済み": "Handled",
   "作業中": "Working",
-  "内容を要約中…": "Summarizing…"
+  "内容を要約中…": "Summarizing…",
+  "セッション一覧": "Sessions",
+  "‹ セッション一覧": "‹ Sessions",
+  "判断待ち": "Decisions needed",
+  "判断待ちはありません": "No decisions needed right now"
 }

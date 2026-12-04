@@ -5470,7 +5470,10 @@ def build_sidebar(active, language="ja"):
     )
     if not active:
         # 一覧ページだけ、判断待ちを1行ずつまとめて上に出す（中身はJSが描く）
-        sidebar += '<section id="decision-queue" aria-live="polite" hidden></section>'
+        sidebar += (
+            f'<a class="decisions-back" href="/">{translate("‹ セッション一覧", language)}</a>'
+            '<section id="decision-queue" aria-live="polite" hidden></section>'
+        )
     sidebar += (
         '<label class="filter-toggle"><input type="checkbox" id="filter-need">'
         f"{translate('要対応のみ表示', language)}</label>"
@@ -6242,6 +6245,29 @@ SIDEBAR_CSS = r"""
     border-radius: 7px; background: transparent; color: #8b949e; font: inherit;
     font-size: .74rem; cursor: pointer; }
   #decision-queue .dq-done:hover { color: #e6edf3; border-color: #8b949e; }
+  #decision-queue a.dq-open { margin: 0; padding: 0; border: 0; background: none;
+    color: inherit; text-decoration: none; }
+  #decision-queue .dq-empty { margin: 0; color: #8b949e; font-size: .84rem; }
+  /* 判断待ちページ（/decisions）: 判断待ちだけを全幅で出す */
+  body.decisions-view aside { width: 100%; flex: 1; border-right: none; }
+  body.decisions-view .launcher-pane, body.decisions-view #global-search,
+  body.decisions-view #global-search-status, body.decisions-view #global-search-results,
+  body.decisions-view .filter-toggle, body.decisions-view #side-sessions,
+  body.decisions-view .new-link { display: none !important; }
+  body.decisions-view #decision-queue { max-width: 960px; }
+  aside .decisions-back { display: none; }
+  body.decisions-view aside .decisions-back { display: inline-block; margin: 0 0 8px;
+    color: #58a6ff; font-size: .86rem; text-decoration: none; }
+  @media (max-width: 799px) {
+    /* SPの一覧ページでは件数が増えると一覧が見えなくなるので、見出しだけ出す */
+    body:not(.decisions-view) #decision-queue { padding: 0; }
+    body:not(.decisions-view) #decision-queue h2 { margin: 0; }
+    body:not(.decisions-view) #decision-queue a.dq-open { display: flex;
+      justify-content: space-between; align-items: center; padding: 10px 12px; }
+    body:not(.decisions-view) #decision-queue a.dq-open::after { content: "›";
+      font-size: 1.1rem; line-height: 1; }
+    body:not(.decisions-view) #decision-queue .dq-row { display: none; }
+  }
   aside .filter-toggle { display: flex; align-items: center; gap: 6px; margin: 2px 0 8px;
     color: #8b949e; font-size: .85rem; cursor: pointer; user-select: none; }
   aside .filter-toggle input { accent-color: #f85149; }
@@ -7001,10 +7027,23 @@ SIDEBAR_JS = r"""
     if (!decisionQueue) return;
     const pending = items.filter(item => item.status_class === "need" || item.status_class === "ask")
       .sort((a, b) => a.name.localeCompare(b.name));
-    decisionQueue.hidden = !pending.length;
-    if (!pending.length) { decisionQueue.replaceChildren(); return; }
+    const decisionsView = document.body.classList.contains("decisions-view");
+    decisionQueue.hidden = !pending.length && !decisionsView;
+    if (!pending.length) {
+      if (!decisionsView) { decisionQueue.replaceChildren(); return; }
+      const empty = document.createElement("p");
+      empty.className = "dq-empty";
+      empty.textContent = "判断待ちはありません";
+      decisionQueue.replaceChildren(empty);
+      return;
+    }
+    // 見出しは別ページへのリンク。SPでは見出しだけ出して行は別ページで見る。
     const heading = document.createElement("h2");
-    heading.textContent = "判断待ち（{n}件）".replace("{n}", pending.length);
+    const headingLink = document.createElement("a");
+    headingLink.className = "dq-open";
+    headingLink.href = "/decisions";
+    headingLink.textContent = "判断待ち（{n}件）".replace("{n}", pending.length);
+    heading.append(headingLink);
     const rows = pending.map(item => {
       const row = document.createElement("div");
       row.className = "dq-row";
@@ -7204,7 +7243,7 @@ LIST_PAGE = r"""<!doctype html>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Agent Deck">
 <meta name="theme-color" content="#171523">
-<title>セッション一覧 - Agent Deck</title>
+<title>{page_title} - Agent Deck</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v={favicon_version}">
 <link rel="alternate icon" type="image/x-icon" href="/favicon.ico?v={favicon_version}">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v={favicon_version}">
@@ -7226,7 +7265,7 @@ LIST_PAGE = r"""<!doctype html>
       --aside-pad-b: max(12px, env(safe-area-inset-bottom)); }}
     .launcher-pane {{ display: none; }}
   }}
-</style></head><body>
+</style></head><body class="{body_class}">
 <div class="app"><aside>{sidebar_heading}{sessions_sidebar}</aside>
 <main class="launcher-pane"><header class="pane-heading"><h1>新規セッション</h1></header>
 <iframe class="launcher-frame" title="＋ 新規セッションを開始"
@@ -9985,12 +10024,18 @@ class Handler(BaseHTTPRequestHandler):
             )
         if parsed.path == "/settings":
             return self._page(render_settings(language))
-        if parsed.path in {"/", "/sessions"}:
+        if parsed.path in {"/", "/sessions", "/decisions"}:
             # デフォルトはセッション一覧。PCは右ペインで選択か新規起動を促し、
             # SPは一覧のみを全画面表示する。0件でもランチャーへ自動遷移しない。
+            # /decisions は同じ画面で判断待ちだけを全幅で出す（SPで件数が多いとき用）。
+            decisions = parsed.path == "/decisions"
             return self._page(
                 localize_source(LIST_PAGE, language).format(
                     language=language,
+                    page_title=translate(
+                        "判断待ち" if decisions else "セッション一覧", language
+                    ),
+                    body_class="decisions-view" if decisions else "",
                     favicon_version=urllib.parse.quote(VERSION),
                     sidebar_heading=sidebar_heading_html(language),
                     sessions_sidebar=build_sidebar(None, language),
