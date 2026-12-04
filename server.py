@@ -17,6 +17,7 @@ import contextlib
 import datetime
 import hashlib
 import html
+import io
 import glob
 import ipaddress
 import json
@@ -5863,10 +5864,23 @@ def save_uploaded_image(data, content_type, session_name):
     return path
 
 
-def save_uploaded_file(data, filename, session_name):
-    """画像以外も含む任意ファイルを保存し、TUI に読ませるパスを返す。"""
-    if not data or len(data) > 15 * 1024 * 1024:
-        raise ValueError("ファイルは15MBまでです")
+# 画像は Claude の読み込み上限に合わせて 15MB のまま。それ以外（動画など）は
+# リクエスト本文をメモリに載せずディスクへ流し込むので大きめまで受け付ける。
+MAX_FILE_UPLOAD_BYTES = 1024 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+def save_uploaded_file(source, filename, session_name, length=None):
+    """画像以外も含む任意ファイルを保存し、TUI に読ませるパスを返す。
+
+    source は bytes か読み取り可能なストリーム。ストリームなら length バイトを
+    チャンクごとに書き出す（動画のような大きいファイルでもメモリを圧迫しない）。
+    """
+    if isinstance(source, (bytes, bytearray)):
+        length = len(source)
+        source = io.BytesIO(source)
+    if not length or length > MAX_FILE_UPLOAD_BYTES:
+        raise ValueError("ファイルは1GBまでです")
     base = os.path.basename(filename or "").strip()
     # パス区切り・制御文字・空白を潰し、先頭ドットを除いて隠しファイル化を防ぐ
     base = re.sub(r"[\\/\x00-\x1f\x7f\s]+", "_", base).lstrip(".")[:80]
@@ -5877,9 +5891,23 @@ def save_uploaded_file(data, filename, session_name):
     os.makedirs(session_dir, mode=0o700, exist_ok=True)
     unique = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
     path = os.path.join(session_dir, f"{unique}-{base}")
-    with open(path, "xb") as output:
-        output.write(data)
-    os.chmod(path, 0o600)
+    remaining = length
+    try:
+        with open(path, "xb") as output:
+            os.chmod(path, 0o600)
+            while remaining > 0:
+                chunk = source.read(min(UPLOAD_CHUNK_BYTES, remaining))
+                if not chunk:
+                    raise ValueError("アップロードが途中で切れました")
+                output.write(chunk)
+                remaining -= len(chunk)
+    except BaseException:
+        # 途中で切れた・書けなかったファイルは中途半端に残さない
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -7334,7 +7362,10 @@ TERMINAL_PAGE = r"""<!doctype html>
     border: 1px solid #30363d; border-radius: 9px; background: #21262d;
     color: #e6edf3; text-decoration: none; font-size: .92em; }}
   .bubble a.file-chip:hover {{ border-color: #58a6ff; }}
-  .bubble .pdf-card {{ margin: 12px 0; }}
+  .bubble .pdf-card, .bubble .video-card {{ margin: 12px 0; }}
+  .bubble .video-card .file-chip {{ margin-bottom: 8px; }}
+  .bubble video.video-preview {{ display: block; max-width: 100%; max-height: min(68vh, 640px);
+    border: 1px solid #3d444d; border-radius: 9px; background: #000; }}
   .bubble .pdf-card .file-chip {{ margin-bottom: 8px; }}
   .bubble iframe.pdf-preview {{ display: block; width: 100%; height: min(68vh, 680px);
     min-height: 420px; border: 1px solid #3d444d; border-radius: 9px; background: #fff; }}
@@ -8801,7 +8832,16 @@ TERMINAL_PAGE = r"""<!doctype html>
         // 保存名の「日時-乱数-」プレフィックスを外して元のファイル名を出す
         chip.textContent = "📄 " + rel.split("/").pop().replace(/^(?:\d{{8}}-\d{{6}}-[0-9a-f]{{8}}|sent-[0-9a-f]{{8}})-/, "");
         chip.addEventListener("click", event => event.stopPropagation());
-        if (rel.toLowerCase().endsWith(".pdf")) {{
+        if (/\.(?:mp4|m4v|mov|webm)$/i.test(rel)) {{
+          const card = document.createElement("div"); card.className = "video-card";
+          const video = document.createElement("video");
+          video.className = "video-preview"; video.controls = true;
+          video.preload = "metadata"; video.playsInline = true;
+          chip.textContent = chip.textContent.replace(/^📄/, "🎬");
+          video.src = chip.href; video.title = chip.textContent;
+          video.addEventListener("click", event => event.stopPropagation());
+          card.append(chip, video); target.append(card);
+        }} else if (rel.toLowerCase().endsWith(".pdf")) {{
           const card = document.createElement("div"); card.className = "pdf-card";
           const preview = document.createElement("iframe");
           preview.className = "pdf-preview"; preview.title = chip.textContent;
@@ -9025,7 +9065,7 @@ TERMINAL_PAGE = r"""<!doctype html>
         // 全文で見せた回答は、新着で「最新」でなくなっても畳み直さない。
         // Set はページを開き直すと空になるので、再訪時は畳まれた状態に戻る
         expandedBubbles.add(key);
-      }} else if (!bubble.querySelector(".pdf-card")) {{
+      }} else if (!bubble.querySelector(".pdf-card, .video-card")) {{
         collapsible.push({{row, bubble, key}});
       }}
     }}
@@ -9307,17 +9347,27 @@ TERMINAL_PAGE = r"""<!doctype html>
     // 画像は既存のサムネイル表示に乗せる。それ以外はパスに変換して入力欄へ入れる
     if ((file.type || "").startsWith("image/") || /\.(?:png|jpe?g|gif|webp)$/i.test(file.name || ""))
       return uploadImage(file);
-    if (file.size > 15 * 1024 * 1024) throw new Error("ファイルは15MBまでです");
+    if (file.size > 1024 * 1024 * 1024) throw new Error("ファイルは1GBまでです");
     status.textContent = "ファイルをアップロード中...";
-    const response = await fetch(
-      "/api/sessions/" + encodeURIComponent(session) + "/file",
-      {{method: "POST", headers: {{
-        "Content-Type": file.type || "application/octet-stream",
-        "X-Filename": encodeURIComponent(file.name || ""),
-      }}, body: file}}
-    );
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "ファイルのアップロードに失敗しました");
+    // 動画は数百MBになるので、fetch ではなく XHR で送って進み具合を出す
+    const data = await new Promise((resolve, reject) => {{
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/sessions/" + encodeURIComponent(session) + "/file");
+      xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name || ""));
+      xhr.upload.onprogress = event => {{
+        if (event.lengthComputable && event.total > 1024 * 1024)
+          status.textContent = "ファイルをアップロード中... " + Math.floor(event.loaded / event.total * 100) + "%";
+      }};
+      xhr.onload = () => {{
+        let body = {{}};
+        try {{ body = JSON.parse(xhr.responseText); }} catch (error) {{}}
+        if (xhr.status >= 200 && xhr.status < 300) resolve(body);
+        else reject(new Error(body.error || "ファイルのアップロードに失敗しました"));
+      }};
+      xhr.onerror = () => reject(new Error("ファイルのアップロードに失敗しました"));
+      xhr.send(file);
+    }});
     const prefix = input.value && !input.value.endsWith("\n") ? "\n" : "";
     input.value += prefix + "添付ファイル: " + data.path + "\n";
     syncInput(); input.focus();
@@ -10456,6 +10506,12 @@ class Handler(BaseHTTPRequestHandler):
         if not client_allowed(self.client_address[0]):
             return self._deny()
         length = int(self.headers.get("Content-Length", 0))
+        file_match = re.fullmatch(
+            r"/api/(?:sessions/(agent-[A-Za-z0-9_.-]+)|launch)/file", self.path
+        )
+        if file_match:
+            # 動画など大きいファイルは本文を読み込まずにディスクへ流す
+            return self._receive_file(file_match.group(1) or "launch", length)
         if length > 16 * 1024 * 1024:
             return self._json({"error": "送信データが大きすぎます"}, 413)
         body = self.rfile.read(length)
@@ -10487,23 +10543,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": str(exc)}, 400)
             except OSError as exc:
                 return self._json({"error": f"画像を保存できませんでした: {exc}"}, 500)
-        file_match = re.fullmatch(
-            r"/api/sessions/(agent-[A-Za-z0-9_.-]+)/file", self.path
-        )
-        if file_match:
-            session = file_match.group(1)
-            if not valid_session(session):
-                return self._json({"error": "セッションが見つかりません"}, 404)
-            try:
-                filename = urllib.parse.unquote(self.headers.get("X-Filename", ""))
-                path = save_uploaded_file(body, filename, session)
-                return self._json({"ok": True, "path": path})
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            except OSError as exc:
-                return self._json(
-                    {"error": f"ファイルを保存できませんでした: {exc}"}, 500
-                )
         try:
             qs = urllib.parse.parse_qs(body.decode("utf-8"))
         except UnicodeDecodeError:
@@ -10871,6 +10910,25 @@ class Handler(BaseHTTPRequestHandler):
             )
         self._page(render(language=self._language()), 404)
 
+    def _receive_file(self, session, length):
+        """添付ファイルを受け取り、保存先パスを返す。session が launch なら起動前の添付。"""
+        if session != "launch" and not valid_session(session):
+            return self._json({"error": "セッションが見つかりません"}, 404)
+        if length > MAX_FILE_UPLOAD_BYTES:
+            # 本文を読まずに返すので、同じ接続は使い回させない
+            self.close_connection = True
+            return self._json({"error": "ファイルは1GBまでです"}, 413)
+        try:
+            filename = urllib.parse.unquote(self.headers.get("X-Filename", ""))
+            path = save_uploaded_file(self.rfile, filename, session, length)
+            return self._json({"ok": True, "path": path})
+        except ValueError as exc:
+            self.close_connection = True
+            return self._json({"error": str(exc)}, 400)
+        except OSError as exc:
+            self.close_connection = True
+            return self._json({"error": f"ファイルを保存できませんでした: {exc}"}, 500)
+
     def _upload_file(self, url_path):
         """アップロード済みファイルをサムネイル/プレビュー用に配信する。"""
         inline_types = {
@@ -10879,6 +10937,10 @@ class Handler(BaseHTTPRequestHandler):
             ".gif": "image/gif",
             ".webp": "image/webp",
             ".pdf": "application/pdf",
+            ".mp4": "video/mp4",
+            ".m4v": "video/mp4",
+            ".mov": "video/quicktime",
+            ".webm": "video/webm",
         }
         # テキスト系はスクリプト実行され得ない text/plain 固定でインライン表示する
         text_types = {
@@ -10910,21 +10972,58 @@ class Handler(BaseHTTPRequestHandler):
                 content_type = "application/octet-stream"
                 attachment = True
         try:
-            with open(path, "rb") as source:
-                data = source.read()
+            size = os.path.getsize(path)
         except OSError:
             return self._json({"error": "ファイルを読み込めませんでした"}, 500)
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        if attachment:
-            quoted = urllib.parse.quote(os.path.basename(path))
-            self.send_header(
-                "Content-Disposition", f"attachment; filename*=UTF-8''{quoted}"
-            )
-        self.send_header("Cache-Control", "private, max-age=86400")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        # 動画の再生（特に iOS Safari）は Range リクエストが前提なので部分配信する
+        start, end = 0, size - 1
+        partial = False
+        range_header = self.headers.get("Range", "") if self.headers else ""
+        range_match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if range_match and size and any(range_match.groups()):
+            first, last = range_match.groups()
+            if first:
+                start = int(first)
+                end = min(int(last), size - 1) if last else size - 1
+            else:
+                start = max(size - int(last), 0)
+            if start > end or start >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            partial = True
+        try:
+            source = open(path, "rb")
+        except OSError:
+            return self._json({"error": "ファイルを読み込めませんでした"}, 500)
+        with source:
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            if attachment:
+                quoted = urllib.parse.quote(os.path.basename(path))
+                self.send_header(
+                    "Content-Disposition", f"attachment; filename*=UTF-8''{quoted}"
+                )
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            source.seek(start)
+            remaining = end - start + 1
+            try:
+                while remaining > 0:
+                    chunk = source.read(min(UPLOAD_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                # 動画のシークで再生側が接続を切るのは通常動作
+                pass
 
     def _local_image(self, path):
         """会話内の Markdown で参照されたローカル画像をインライン配信する。"""

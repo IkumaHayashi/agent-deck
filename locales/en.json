@@ -274,7 +274,6 @@
   "画像は15MBまでです": "Images must be 15 MB or smaller",
   "画像をアップロード中...": "Uploading image...",
   "画像のアップロードに失敗しました": "Could not upload the image",
-  "ファイルは15MBまでです": "Files must be 15 MB or smaller",
   "ファイルをアップロード中...": "Uploading file...",
   "ファイルのアップロードに失敗しました": "Could not upload the file",
   "ファイルを添付しました": "File attached",
@@ -316,7 +315,6 @@
   "通常": "Standard",
   "⚠️ バイパス": "⚠️ Bypass",
   "最初のプロンプト（任意）": "Initial prompt (optional)",
-  "起動時に渡す指示。📎 から画像を添付できます": "Instructions passed at launch. Attach images with 📎",
   "画像を添付": "Attach image",
   "プロジェクト": "Projects",
   "Issue / PRから起動": "Launch from an issue or PR",
@@ -439,5 +437,9 @@
   "セッション一覧": "Sessions",
   "‹ セッション一覧": "‹ Sessions",
   "判断待ち": "Decisions needed",
-  "判断待ちはありません": "No decisions needed right now"
+  "判断待ちはありません": "No decisions needed right now",
+  "ファイルは1GBまでです": "Files must be 1 GB or smaller",
+  "アップロードが途中で切れました": "The upload was interrupted",
+  "起動時に渡す指示。📎 から画像・動画を添付できます": "Instructions passed at launch. Attach images or videos with 📎",
+  "画像・動画を添付": "Attach image or video"
 }

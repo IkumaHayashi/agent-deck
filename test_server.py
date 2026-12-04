@@ -1610,6 +1610,102 @@ class FrontendTemplateTest(unittest.TestCase):
 
         self.assertTrue(path.endswith(".jpg"))
 
+    def test_uploaded_file_streams_large_body_to_disk(self):
+        body = b"\x00\x00\x00\x18ftypmp42" + b"v" * (3 * server.UPLOAD_CHUNK_BYTES)
+        with (
+            tempfile.TemporaryDirectory() as upload_dir,
+            mock.patch.object(server, "UPLOAD_DIR", upload_dir),
+        ):
+            path = server.save_uploaded_file(
+                io.BytesIO(body), "IMG 0001.MOV", "launch", len(body)
+            )
+
+            with open(path, "rb") as saved:
+                self.assertEqual(body, saved.read())
+            self.assertTrue(path.endswith("-IMG_0001.MOV"))
+            self.assertEqual(0o600, os.stat(path).st_mode & 0o777)
+
+    def test_uploaded_file_removes_partial_data_when_body_is_short(self):
+        with (
+            tempfile.TemporaryDirectory() as upload_dir,
+            mock.patch.object(server, "UPLOAD_DIR", upload_dir),
+        ):
+            with self.assertRaises(ValueError):
+                server.save_uploaded_file(io.BytesIO(b"abc"), "clip.mp4", "launch", 10)
+
+            self.assertEqual([], os.listdir(os.path.join(upload_dir, "launch")))
+
+    def test_file_upload_accepts_body_over_form_limit(self):
+        handler = object.__new__(server.Handler)
+        handler.client_address = ("127.0.0.1", 12345)
+        length = 200 * 1024 * 1024
+        handler.headers = {"Content-Length": str(length), "X-Filename": "clip.mp4"}
+        handler.rfile = io.BytesIO()
+        handler.path = "/api/launch/file"
+
+        with (
+            mock.patch.object(
+                server, "save_uploaded_file", return_value="/tmp/clip.mp4"
+            ) as save,
+            mock.patch.object(handler, "_json") as response,
+        ):
+            handler.do_POST()
+
+        save.assert_called_once_with(handler.rfile, "clip.mp4", "launch", length)
+        response.assert_called_once_with({"ok": True, "path": "/tmp/clip.mp4"})
+
+    def test_file_upload_rejects_body_over_file_limit_without_reading(self):
+        handler = object.__new__(server.Handler)
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.headers = {
+            "Content-Length": str(server.MAX_FILE_UPLOAD_BYTES + 1),
+            "X-Filename": "clip.mp4",
+        }
+        handler.rfile = mock.Mock()
+        handler.path = "/api/sessions/agent-test/file"
+
+        with (
+            mock.patch.object(server, "valid_session", return_value=True),
+            mock.patch.object(handler, "_json") as response,
+        ):
+            handler.do_POST()
+
+        handler.rfile.read.assert_not_called()
+        response.assert_called_once_with({"error": "ファイルは1GBまでです"}, 413)
+
+    def test_uploaded_video_supports_range_requests(self):
+        with (
+            tempfile.TemporaryDirectory() as upload_dir,
+            mock.patch.object(server, "UPLOAD_DIR", upload_dir),
+        ):
+            upload_dir = os.path.realpath(upload_dir)
+            server.UPLOAD_DIR = upload_dir
+            os.makedirs(os.path.join(upload_dir, "agent-test"))
+            with open(os.path.join(upload_dir, "agent-test", "clip.mov"), "wb") as out:
+                out.write(b"0123456789")
+            handler = object.__new__(server.Handler)
+            handler.headers = {"Range": "bytes=2-5"}
+            handler.wfile = io.BytesIO()
+            handler.send_response = mock.Mock()
+            handler.send_header = mock.Mock()
+            handler.end_headers = mock.Mock()
+
+            handler._upload_file("/uploads/agent-test/clip.mov")
+
+        handler.send_response.assert_called_once_with(206)
+        headers = dict(call.args for call in handler.send_header.call_args_list)
+        self.assertEqual("video/quicktime", headers["Content-Type"])
+        self.assertEqual("bytes 2-5/10", headers["Content-Range"])
+        self.assertEqual("4", headers["Content-Length"])
+        self.assertEqual(b"2345", handler.wfile.getvalue())
+
+    def test_terminal_shows_uploaded_video_inline(self):
+        page = server.TERMINAL_PAGE
+
+        self.assertIn('card.className = "video-card"', page)
+        self.assertIn("video.playsInline = true", page)
+        self.assertIn("xhr.upload.onprogress", page)
+
     def test_terminal_drop_upload_keeps_visible_feedback(self):
         page = server.TERMINAL_PAGE
 
