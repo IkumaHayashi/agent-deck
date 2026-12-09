@@ -5996,8 +5996,19 @@ def set_session_metadata(
 def wait_for_new_session_id(tool, cwd, started_at, timeout=4):
     deadline = time.time() + timeout
     while time.time() < deadline:
+        # 同じ場所で続けて起動すると、直前に起動した別セッションの会話が
+        # まだ「新しい会話」に見える。他のセッションが開いている会話は除く。
+        taken = {
+            item["session_id"]
+            for item in live_registered_sessions()
+            if item["tool"] == tool and item["session_id"]
+        }
         candidates = resume_candidates(tool, cwd)
-        recent = [item for item in candidates if item["created"] >= started_at - 2]
+        recent = [
+            item
+            for item in candidates
+            if item["created"] >= started_at - 2 and item["id"] not in taken
+        ]
         if recent:
             return min(recent, key=lambda item: abs(item["created"] - started_at))["id"]
         time.sleep(0.2)

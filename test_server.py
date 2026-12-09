@@ -4974,5 +4974,38 @@ class ScreenBackgroundTest(unittest.TestCase):
         self.assertEqual("", server.screen_background_label(screen))
 
 
+class NewSessionIdTests(unittest.TestCase):
+    def test_skips_conversation_held_by_another_session(self):
+        # 同じ場所で続けて起動したとき、直前のセッションの会話を拾わない
+        now = 1000.0
+        candidates = [
+            {"id": "previous", "created": now - 1},
+            {"id": "mine", "created": now + 2},
+        ]
+        live = [{"name": "agent-a", "tool": "claude", "session_id": "previous"}]
+        with (
+            mock.patch.object(server, "resume_candidates", return_value=candidates),
+            mock.patch.object(server, "live_registered_sessions", return_value=live),
+        ):
+            self.assertEqual(
+                server.wait_for_new_session_id("claude", "/tmp/project", now), "mine"
+            )
+
+    def test_waits_when_only_held_conversation_exists(self):
+        now = 1000.0
+        candidates = [{"id": "previous", "created": now - 1}]
+        live = [{"name": "agent-a", "tool": "claude", "session_id": "previous"}]
+        with (
+            mock.patch.object(server, "resume_candidates", return_value=candidates),
+            mock.patch.object(server, "live_registered_sessions", return_value=live),
+        ):
+            self.assertEqual(
+                server.wait_for_new_session_id(
+                    "claude", "/tmp/project", now, timeout=0.3
+                ),
+                "",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
