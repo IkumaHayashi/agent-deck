@@ -4113,6 +4113,65 @@ class ClaudeShellCommandTest(unittest.TestCase):
             ),
         )
 
+    def test_skill_body_is_not_shown_as_user_message(self):
+        item = {
+            "type": "user",
+            "isMeta": True,
+            "turnCompanion": True,
+            "sourceToolUseID": "toolu_x",
+            "message": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Base directory for this skill: /tmp/s\n\n# 手順",
+                    }
+                ]
+            },
+        }
+
+        self.assertIsNone(server.user_message_entry(item, "claude"))
+        self.assertEqual("", server.user_summary_text(item, "claude"))
+
+    def test_scheduled_prompt_is_labeled_not_as_mine(self):
+        item = {
+            "type": "user",
+            "isMeta": True,
+            "turnOrigin": "scheduled",
+            "message": {"content": "PR #1 の定期確認"},
+        }
+
+        self.assertEqual(
+            {"role": "user", "text": "PR #1 の定期確認", "origin": "⏰ 定期実行"},
+            server.user_message_entry(item, "claude"),
+        )
+        self.assertEqual(
+            "⏰ 定期実行: PR #1 の定期確認", server.user_summary_text(item, "claude")
+        )
+
+    def test_peer_message_is_labeled_but_channel_message_is_mine(self):
+        peer = {
+            "type": "user",
+            "isMeta": True,
+            "turnOrigin": "peer",
+            "origin": {"kind": "peer", "from": "a1"},
+            "message": {"content": "Another Claude session sent a message: 完了"},
+        }
+        channel = {
+            "type": "user",
+            "isMeta": True,
+            "turnOrigin": "peer",
+            "origin": {"kind": "channel", "server": "plugin:discord:discord"},
+            "message": {"content": "予定教えて"},
+        }
+
+        self.assertEqual(
+            "🤝 他のセッションから", server.user_message_entry(peer, "claude")["origin"]
+        )
+        self.assertEqual(
+            {"role": "user", "text": "予定教えて"},
+            server.user_message_entry(channel, "claude"),
+        )
+
     def test_user_shell_command_is_rendered_as_markdown(self):
         item = {
             "type": "user",
@@ -4972,6 +5031,39 @@ class ScreenBackgroundTest(unittest.TestCase):
         screen = "1 local agent running"
 
         self.assertEqual("", server.screen_background_label(screen))
+
+
+class NewSessionIdTests(unittest.TestCase):
+    def test_skips_conversation_held_by_another_session(self):
+        # 同じ場所で続けて起動したとき、直前のセッションの会話を拾わない
+        now = 1000.0
+        candidates = [
+            {"id": "previous", "created": now - 1},
+            {"id": "mine", "created": now + 2},
+        ]
+        live = [{"name": "agent-a", "tool": "claude", "session_id": "previous"}]
+        with (
+            mock.patch.object(server, "resume_candidates", return_value=candidates),
+            mock.patch.object(server, "live_registered_sessions", return_value=live),
+        ):
+            self.assertEqual(
+                server.wait_for_new_session_id("claude", "/tmp/project", now), "mine"
+            )
+
+    def test_waits_when_only_held_conversation_exists(self):
+        now = 1000.0
+        candidates = [{"id": "previous", "created": now - 1}]
+        live = [{"name": "agent-a", "tool": "claude", "session_id": "previous"}]
+        with (
+            mock.patch.object(server, "resume_candidates", return_value=candidates),
+            mock.patch.object(server, "live_registered_sessions", return_value=live),
+        ):
+            self.assertEqual(
+                server.wait_for_new_session_id(
+                    "claude", "/tmp/project", now, timeout=0.3
+                ),
+                "",
+            )
 
 
 if __name__ == "__main__":
