@@ -371,6 +371,19 @@ class FrontendTemplateTest(unittest.TestCase):
         self.assertEqual("ja", server.preferred_language("", "", "en;q=0"))
         self.assertEqual("ja", server.preferred_language("", "", "fr-FR"))
 
+    def test_every_page_applies_saved_font_scale_before_render(self):
+        tag = '<script src="/static/font-scale.js?v={favicon_version}"></script>'
+        sources = [server.LIST_PAGE, server.TERMINAL_PAGE]
+        for name in ("new.html", "settings.html"):
+            path = os.path.join(os.path.dirname(__file__), "templates", name)
+            with open(path, encoding="utf-8") as source:
+                sources.append(source.read())
+        for source in sources:
+            head = source.split("</head>", 1)[0]
+            self.assertIn(tag, head)
+            # 本文の基準サイズを px で固定すると、ルートの倍率が効かなくなる。
+            self.assertNotRegex(head, r"body \{\{?[^}]*font-size: \d+px")
+
     def test_english_launcher_has_localized_assets_without_switch(self):
         with mock.patch.object(server, "recent_conversations", return_value=[]):
             page = server.render(language="en")

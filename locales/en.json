@@ -441,5 +441,11 @@
   "ファイルは1GBまでです": "Files must be 1 GB or smaller",
   "アップロードが途中で切れました": "The upload was interrupted",
   "起動時に渡す指示。📎 から画像・動画を添付できます": "Instructions passed at launch. Attach images or videos with 📎",
-  "画像・動画を添付": "Attach image or video"
+  "画像・動画を添付": "Attach image or video",
+  "文字の大きさ": "Text size",
+  "このブラウザだけに保存され、すぐに反映されます。": "Saved in this browser only and applied immediately.",
+  "文字を小さめにする": "Smaller text",
+  "文字を標準の大きさにする": "Default text size",
+  "文字を大きめにする": "Larger text",
+  "文字をとても大きくする": "Largest text"
 }

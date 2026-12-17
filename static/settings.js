@@ -103,3 +103,23 @@ settingsForm.addEventListener("submit", async event => {
     settingsSave.disabled = false;
   }
 });
+
+// 文字の大きさはサーバー設定ではなくブラウザに保存する。保存ボタンを待たずに反映する。
+const fontScaleButtons = document.querySelectorAll("[data-font-scale]");
+function syncFontScale() {
+  const current = window.AgentDeckFontScale ? window.AgentDeckFontScale.get() : 100;
+  fontScaleButtons.forEach(button => {
+    const selected = Number(button.dataset.fontScale) === current;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-checked", selected ? "true" : "false");
+  });
+}
+fontScaleButtons.forEach(button => {
+  button.addEventListener("click", () => {
+    if (!window.AgentDeckFontScale) return;
+    window.AgentDeckFontScale.set(button.dataset.fontScale);
+    syncFontScale();
+  });
+});
+window.addEventListener("storage", syncFontScale);
+syncFontScale();
