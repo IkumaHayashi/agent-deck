@@ -4113,6 +4113,65 @@ class ClaudeShellCommandTest(unittest.TestCase):
             ),
         )
 
+    def test_skill_body_is_not_shown_as_user_message(self):
+        item = {
+            "type": "user",
+            "isMeta": True,
+            "turnCompanion": True,
+            "sourceToolUseID": "toolu_x",
+            "message": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Base directory for this skill: /tmp/s\n\n# 手順",
+                    }
+                ]
+            },
+        }
+
+        self.assertIsNone(server.user_message_entry(item, "claude"))
+        self.assertEqual("", server.user_summary_text(item, "claude"))
+
+    def test_scheduled_prompt_is_labeled_not_as_mine(self):
+        item = {
+            "type": "user",
+            "isMeta": True,
+            "turnOrigin": "scheduled",
+            "message": {"content": "PR #1 の定期確認"},
+        }
+
+        self.assertEqual(
+            {"role": "user", "text": "PR #1 の定期確認", "origin": "⏰ 定期実行"},
+            server.user_message_entry(item, "claude"),
+        )
+        self.assertEqual(
+            "⏰ 定期実行: PR #1 の定期確認", server.user_summary_text(item, "claude")
+        )
+
+    def test_peer_message_is_labeled_but_channel_message_is_mine(self):
+        peer = {
+            "type": "user",
+            "isMeta": True,
+            "turnOrigin": "peer",
+            "origin": {"kind": "peer", "from": "a1"},
+            "message": {"content": "Another Claude session sent a message: 完了"},
+        }
+        channel = {
+            "type": "user",
+            "isMeta": True,
+            "turnOrigin": "peer",
+            "origin": {"kind": "channel", "server": "plugin:discord:discord"},
+            "message": {"content": "予定教えて"},
+        }
+
+        self.assertEqual(
+            "🤝 他のセッションから", server.user_message_entry(peer, "claude")["origin"]
+        )
+        self.assertEqual(
+            {"role": "user", "text": "予定教えて"},
+            server.user_message_entry(channel, "claude"),
+        )
+
     def test_user_shell_command_is_rendered_as_markdown(self):
         item = {
             "type": "user",

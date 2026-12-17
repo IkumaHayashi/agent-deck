@@ -970,15 +970,11 @@ def user_message_raw(item, tool):
         # 本文中の同名タグは Claude Code が「<\」付きにエスケープしている。
         text = text.replace("<\\pasted_content", "<pasted_content")
     text = text.strip()
-    # Claude Code が画像を読み込むたびに、表示用の縮尺情報を内部 user 発言として
-    # 記録する。元画像は直前の発言でカード表示済みなので、チャットには出さない。
-    if (
-        tool == "claude"
-        and item.get("isMeta")
-        and item.get("turnCompanion")
-        and text.startswith("[Image: original ")
-        and text.endswith("original image.]")
-    ):
+    # Claude Code がターンに添えて差し込む内部 user 発言（スキル本文・画像の縮尺
+    # 情報・system-reminder 等）は isMeta かつ turnCompanion で記録される。TUI でも
+    # 出ない読み手向けでない文なので、チャットには出さない。予約実行のプロンプトや
+    # 他セッションからのメッセージは isMeta でも turnCompanion が付かず、こちらは残す。
+    if tool == "claude" and item.get("isMeta") and item.get("turnCompanion"):
         return ""
     if text and not text.startswith(
         (
@@ -1044,6 +1040,25 @@ def slash_log_text(text, limit=2000):
     return ""  # caveat 等、読み手には意味のない指示文は落とす
 
 
+def auto_origin_label(item, tool):
+    """人が打ったのではない user 発言なら、その出どころの見出しを返す。
+
+    ScheduleWakeup・/loop・cron の予約実行や、他セッションからの中継は
+    isMeta 付きの user 発言として記録され、turnOrigin に出どころが入る。
+    Discord などのチャンネル経由は本人の発言なので対象にしない。
+    """
+    if tool != "claude" or not item.get("isMeta"):
+        return ""
+    origin = item.get("turnOrigin")
+    if origin == "scheduled":
+        return "⏰ 定期実行"
+    if origin == "peer" and (item.get("origin") or {}).get("kind") == "peer":
+        return "🤝 他のセッションから"
+    if origin == "system":
+        return "⚙️ システム"
+    return ""
+
+
 def user_message_entry(item, tool):
     """ユーザー発言を {role, text} で返す。
 
@@ -1066,6 +1081,9 @@ def user_message_entry(item, tool):
         body = user_shell_log_text(text)
         return {"role": "user", "text": body} if body else None
     if not text.startswith("<bash-"):
+        label = auto_origin_label(item, tool)
+        if label:
+            return {"role": "user", "text": text, "origin": label}
         return {"role": "user", "text": text}
     body = bash_log_text(text)
     if not body:
@@ -1095,6 +1113,9 @@ def user_summary_text(item, tool):
         text = "$ " + command.group(1).strip() if command else ""
     # 添付画像のフルパスは一覧では邪魔なので目印に置き換える。
     text = UPLOAD_MENTION_RE.sub("📎画像", text)
+    label = auto_origin_label(item, tool)
+    if label and text:
+        text = f"{label}: {text}"
     return " ".join(text.split())
 
 
@@ -2016,6 +2037,11 @@ def wait_classifier_context(path, tool, background_work=""):
     for index, item in enumerate(messages):
         # サブエージェントの完了通知や他セッションからの報告は user 扱いで記録されるが、
         # 依頼主の発言ではない。混ぜると依頼主とのやり取りに見えて要対応に倒れる。
+        if item.get("origin"):
+            lines.append(
+                f"── {item['origin']}（依頼主ではない） ──\n{item['text'][-500:]}"
+            )
+            continue
         if item["role"] == "user" and re.match(
             r"\s*<(?:task-notification|agent-message)\b", item["text"]
         ):
@@ -2270,7 +2296,7 @@ def sidebar_status(item):
 def session_transcript(path, tool, history=()):
     labels = {"user": "あなた", "assistant": tool, "tool": "ツール"}
     return "\n\n".join(
-        f"── {labels[item['role']]} ──\n{item['text']}"
+        f"── {item.get('origin') or labels[item['role']]} ──\n{item['text']}"
         for item in session_messages(path, tool, history=history)
     )
 
@@ -7529,6 +7555,14 @@ TERMINAL_PAGE = r"""<!doctype html>
   .message.user .bubble {{ max-width: min(82%, 720px); padding: 11px 15px;
     border: 1px solid #3d444d; border-radius: 18px 18px 5px 18px; background: #21262d; }}
   .message.assistant .bubble {{ padding: 4px 2px; }}
+  .message.auto details {{ border-left: 2px solid #30363d; padding-left: 10px; color: #8b949e; }}
+  .message.auto summary {{ cursor: pointer; display: flex; gap: 8px; min-width: 0;
+    font-size: 13px; list-style: none; }}
+  .message.auto summary::-webkit-details-marker {{ display: none; }}
+  .message.auto .auto-label {{ flex: none; }}
+  .message.auto .auto-first {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .message.auto details[open] .auto-first {{ display: none; }}
+  .message.auto .bubble {{ padding: 6px 2px; font-size: 14px; }}
   .message.pending .bubble {{ opacity: .55; }}
   .bubble mark.search-hit {{ padding: 1px 2px; border-radius: 3px;
     background: #bb8009; color: #fff; }}
@@ -9054,6 +9088,28 @@ TERMINAL_PAGE = r"""<!doctype html>
     for (const item of messages) {{
       const row = document.createElement("div");
       row.className = "message " + item.role + (item.pending ? " pending" : "");
+      if (item.origin) {{
+        // 予約実行や他セッションからの中継はあなたの発言ではないので、吹き出しにせず
+        // 出どころの見出しと1行目だけを出し、タップで全文を開く。
+        row.className = "message auto";
+        const details = document.createElement("details");
+        const summary = document.createElement("summary");
+        const label = document.createElement("span"); label.className = "auto-label";
+        label.textContent = item.origin;
+        const first = document.createElement("span"); first.className = "auto-first";
+        first.textContent = item.text.split("\n").find(line => line.trim()) || "";
+        summary.append(label, first);
+        const body = document.createElement("div"); body.className = "bubble";
+        renderMarkdown(body, item.text);
+        // 新着で再描画しても、開いたものは開いたままにする（長文の展開と同じ扱い）
+        const openKey = "auto|" + item.text.length + "|" + item.text.slice(0, 80);
+        details.open = expandedBubbles.has(openKey);
+        details.addEventListener("toggle", () => {{
+          if (details.open) expandedBubbles.add(openKey); else expandedBubbles.delete(openKey);
+        }});
+        details.append(summary, body); row.append(details); chat.append(row);
+        continue;
+      }}
       const bubble = document.createElement("div"); bubble.className = "bubble";
       renderMarkdown(bubble, item.text);
       if (item.role === "user" && !document.body.classList.contains("readonly")) {{
