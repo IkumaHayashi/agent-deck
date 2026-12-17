@@ -6323,16 +6323,15 @@ SIDEBAR_CSS = r"""
   aside .decisions-back { display: none; }
   body.decisions-view aside .decisions-back { display: inline-block; margin: 0 0 8px;
     color: #58a6ff; font-size: .86rem; text-decoration: none; }
-  @media (max-width: 799px) {
-    /* SPの一覧ページでは件数が増えると一覧が見えなくなるので、見出しだけ出す */
-    body:not(.decisions-view) #decision-queue { padding: 0; }
-    body:not(.decisions-view) #decision-queue h2 { margin: 0; }
-    body:not(.decisions-view) #decision-queue a.dq-open { display: flex;
-      justify-content: space-between; align-items: center; padding: 10px 12px; }
-    body:not(.decisions-view) #decision-queue a.dq-open::after { content: "›";
-      font-size: 1.1rem; line-height: 1; }
-    body:not(.decisions-view) #decision-queue .dq-row { display: none; }
-  }
+  /* 一覧ページでは件数が増えるとセッション一覧が押し出されて見えなくなるので、
+     PC・SPとも見出しだけ出し、行は判断待ちページで見る */
+  body:not(.decisions-view) #decision-queue { padding: 0; }
+  body:not(.decisions-view) #decision-queue h2 { margin: 0; }
+  body:not(.decisions-view) #decision-queue a.dq-open { display: flex;
+    justify-content: space-between; align-items: center; padding: 10px 12px; }
+  body:not(.decisions-view) #decision-queue a.dq-open::after { content: "›";
+    font-size: 1.1rem; line-height: 1; }
+  body:not(.decisions-view) #decision-queue .dq-row { display: none; }
   aside .filter-toggle { display: flex; align-items: center; gap: 6px; margin: 2px 0 8px;
     color: #8b949e; font-size: .85rem; cursor: pointer; user-select: none; }
   aside .filter-toggle input { accent-color: #f85149; }
@@ -7102,7 +7101,7 @@ SIDEBAR_JS = r"""
       decisionQueue.replaceChildren(empty);
       return;
     }
-    // 見出しは別ページへのリンク。SPでは見出しだけ出して行は別ページで見る。
+    // 見出しは別ページへのリンク。一覧ページでは見出しだけ出して行は別ページで見る。
     const heading = document.createElement("h2");
     const headingLink = document.createElement("a");
     headingLink.className = "dq-open";

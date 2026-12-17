@@ -1501,12 +1501,13 @@ class FrontendTemplateTest(unittest.TestCase):
         self.assertIn('<body class="decisions-view">', body)
         self.assertIn('id="decision-queue"', body)
         self.assertIn('class="decisions-back" href="/"', body)
-        # SPの一覧では見出しだけ出し、行は /decisions で見る
+        # 一覧ではPC・SPとも見出しだけ出し、行は /decisions で見る
         self.assertIn('headingLink.href = "/decisions"', server.SIDEBAR_JS)
-        self.assertIn(
-            "body:not(.decisions-view) #decision-queue .dq-row { display: none; }",
-            server.SIDEBAR_CSS,
-        )
+        rule = "body:not(.decisions-view) #decision-queue .dq-row { display: none; }"
+        self.assertIn(rule, server.SIDEBAR_CSS)
+        # 画面幅の条件の内側に入れると、PCで行が出てセッション一覧が押し出される
+        before = server.SIDEBAR_CSS[: server.SIDEBAR_CSS.index(rule)]
+        self.assertEqual(before.count("{"), before.count("}"))
 
     def test_startup_question_is_not_hidden_by_empty_conversation(self):
         self.assertIn(
