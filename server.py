@@ -7309,6 +7309,7 @@ LIST_PAGE = r"""<!doctype html>
 <meta name="apple-mobile-web-app-title" content="Agent Deck">
 <meta name="theme-color" content="#171523">
 <title>{page_title} - Agent Deck</title>
+<script src="/static/font-scale.js?v={favicon_version}"></script>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v={favicon_version}">
 <link rel="alternate icon" type="image/x-icon" href="/favicon.ico?v={favicon_version}">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v={favicon_version}">
@@ -7317,7 +7318,7 @@ LIST_PAGE = r"""<!doctype html>
   :root {{ color-scheme: dark; }}
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; height: 100dvh; overflow: hidden;
-    background: #0d1117; color: #e6edf3; font-family: -apple-system, sans-serif; font-size: 18px; }}
+    background: #0d1117; color: #e6edf3; font-family: -apple-system, sans-serif; font-size: 1.125rem; }}
   .app {{ height: 100%; display: flex; }}
 {sidebar_css}
   .launcher-pane {{ min-width: 0; flex: 1; display: flex; flex-direction: column; }}
@@ -7351,6 +7352,7 @@ TERMINAL_PAGE = r"""<!doctype html>
 <meta name="apple-mobile-web-app-title" content="Agent Deck">
 <meta name="theme-color" content="#171523">
 <title>{title}</title>
+<script src="/static/font-scale.js?v={favicon_version}"></script>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v={favicon_version}">
 <link rel="alternate icon" type="image/x-icon" href="/favicon.ico?v={favicon_version}">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v={favicon_version}">
@@ -7359,7 +7361,7 @@ TERMINAL_PAGE = r"""<!doctype html>
   :root {{ color-scheme: dark; }}
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; height: 100dvh; overflow: hidden;
-    background: #0d1117; color: #e6edf3; font-family: -apple-system, sans-serif; font-size: 18px; }}
+    background: #0d1117; color: #e6edf3; font-family: -apple-system, sans-serif; font-size: 1.125rem; }}
   .app {{ height: 100%; display: flex; }}
 {sidebar_css}
   header .ctx {{ font-size: .72rem; padding: 2px 7px; }}
@@ -7474,7 +7476,7 @@ TERMINAL_PAGE = r"""<!doctype html>
     line-height: 11px; text-align: center; user-select: none; }}
   .st-A {{ color: #3fb950; }} .st-M {{ color: #d29922; }}
   .st-D {{ color: #f85149; }} .st-R {{ color: #8b949e; }}
-  #review-diff {{ flex: 1; min-height: 0; overflow: auto; font: 12px/1.5 ui-monospace,
+  #review-diff {{ flex: 1; min-height: 0; overflow: auto; font: .75rem/1.5 ui-monospace,
     SFMono-Regular, Menlo, monospace; }}
   .diff-file-title {{ position: sticky; top: 0; z-index: 1; padding: 8px 10px;
     background: #161b22; border-bottom: 1px solid #30363d; font-weight: 700; }}
@@ -7539,7 +7541,7 @@ TERMINAL_PAGE = r"""<!doctype html>
   header small {{ display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     color: #8b949e; margin-top: 2px; }}
   #screen {{ flex: 1; min-height: 0; margin: 0; padding: 12px; overflow: auto; white-space: pre-wrap;
-    overflow-wrap: anywhere; font: 18px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }}
+    overflow-wrap: anywhere; font: 1.125rem/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }}
   #chat {{ flex: 1; min-height: 0; overflow-y: auto; padding: 22px max(16px, 6vw); }}
   #chat-navigation {{ position: relative; flex: 0 0 0; }}
   #chat[hidden] ~ #chat-navigation, body.review-open #chat-navigation {{ display: none; }}
@@ -7557,12 +7559,12 @@ TERMINAL_PAGE = r"""<!doctype html>
   .message.assistant .bubble {{ padding: 4px 2px; }}
   .message.auto details {{ border-left: 2px solid #30363d; padding-left: 10px; color: #8b949e; }}
   .message.auto summary {{ cursor: pointer; display: flex; gap: 8px; min-width: 0;
-    font-size: 13px; list-style: none; }}
+    font-size: .8125rem; list-style: none; }}
   .message.auto summary::-webkit-details-marker {{ display: none; }}
   .message.auto .auto-label {{ flex: none; }}
   .message.auto .auto-first {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
   .message.auto details[open] .auto-first {{ display: none; }}
-  .message.auto .bubble {{ padding: 6px 2px; font-size: 14px; }}
+  .message.auto .bubble {{ padding: 6px 2px; font-size: .875rem; }}
   .message.pending .bubble {{ opacity: .55; }}
   .bubble mark.search-hit {{ padding: 1px 2px; border-radius: 3px;
     background: #bb8009; color: #fff; }}
@@ -7666,7 +7668,7 @@ TERMINAL_PAGE = r"""<!doctype html>
     box-shadow: 0 1px 5px #000a; cursor: pointer; }}
   textarea {{ width: 100%; min-height: 80px; resize: vertical; padding: 12px; color: #e6edf3;
     background: #0d1117; border: 1px solid #484f58; border-radius: 8px;
-    font-family: inherit; font-size: 17px; line-height: 1.5; }}
+    font-family: inherit; font-size: max(16px, 1.0625rem); line-height: 1.5; }}
   .buttons {{ display: flex; gap: 6px; margin-top: 7px; }}
   #attach {{ flex: 0 0 auto; padding: 10px 13px; font-size: 1.05rem; }}
   button {{ flex: 1; padding: 10px 6px; color: #e6edf3; background: #21262d;

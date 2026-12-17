@@ -4,6 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#171523">
 <title>設定 - Agent Deck</title>
+<script src="/static/font-scale.js?v={favicon_version}"></script>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v={favicon_version}">
 <link rel="stylesheet" href="/static/settings.css?v={static_version}">
 <style>{sidebar_css}</style></head><body>
@@ -24,6 +25,13 @@
       <section class="settings-section active" data-settings-section="general">
         <h2>一般</h2>
         <div class="setting-card">
+          <div class="field-row"><div><strong>文字の大きさ</strong><small>このブラウザだけに保存され、すぐに反映されます。</small></div>
+            <div class="font-scale" role="radiogroup" aria-label="文字の大きさ">
+              <button type="button" role="radio" data-font-scale="87.5" title="文字を小さめにする" aria-label="文字を小さめにする">A</button>
+              <button type="button" role="radio" data-font-scale="100" title="文字を標準の大きさにする" aria-label="文字を標準の大きさにする">A</button>
+              <button type="button" role="radio" data-font-scale="112.5" title="文字を大きめにする" aria-label="文字を大きめにする">A</button>
+              <button type="button" role="radio" data-font-scale="125" title="文字をとても大きくする" aria-label="文字をとても大きくする">A</button>
+            </div></div>
           <div class="field-row"><div><strong>表示言語</strong><small>画面に表示する言語です。</small></div>{language_switch}</div>
           <label class="field-row"><span><strong>セッションを自動復元</strong><small>Macの再起動後に通常セッションを会話IDから復元します。</small></span><span class="switch"><input type="checkbox" name="restore_sessions" value="1"{restore_checked}><i></i></span></label>
           <label class="field-block"><strong>差分の初期表示</strong><small>セッションを開いたときのデフォルトブランチとの差分表示です。</small>

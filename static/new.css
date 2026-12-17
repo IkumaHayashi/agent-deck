@@ -1,5 +1,5 @@
   :root { color-scheme: light dark; }
-  body { font-family: -apple-system, sans-serif; max-width: 960px; margin: 0 auto; padding: 20px; font-size: 18px; }
+  body { font-family: -apple-system, sans-serif; max-width: 960px; margin: 0 auto; padding: 20px; font-size: 1.125rem; }
   body.embedded { padding-top: 12px; }
   body.embedded > h1, body.embedded > nav { display: none; }
   h1 { display: flex; align-items: center; gap: 10px; font-size: 1.65rem; }
@@ -24,7 +24,7 @@
   .msg { padding: 12px; border-radius: 10px; margin: 12px 0; }
   .ok { background: #00b8941a; border: 1px solid #00b894; }
   .err { background: #d635451a; border: 1px solid #d63545; }
-  input[type=text], input[type=search] { width: 100%; -webkit-appearance: none; appearance: none; padding: 10px; font-size: 1rem; border: 1px solid #8884;
+  input[type=text], input[type=search] { width: 100%; -webkit-appearance: none; appearance: none; padding: 10px; font-size: max(16px, 1rem); border: 1px solid #8884;
     border-radius: 8px; box-sizing: border-box; margin: 8px 0; }
   .models { display: flex; gap: 4px; margin: 8px 0 4px; }
   .models label { flex: 1; text-align: center; padding: 8px 2px; font-size: .85rem;
@@ -34,9 +34,9 @@
   .models input:checked + span { font-weight: bold; }
   .models label:has(input:checked) { background: #6c5ce74d; border-color: #6c5ce7; }
   .bypass-modes label:has(input[value="bypass"]:checked) { background: #d635452e; border-color: #d63545; }
-  select { width: 100%; padding: 12px; font-size: 1rem; border: 1px solid #8884;
+  select { width: 100%; padding: 12px; font-size: max(16px, 1rem); border: 1px solid #8884;
     border-radius: 8px; margin: 8px 0; -webkit-appearance: none; background: transparent; }
-  textarea { width: 100%; padding: 10px; font-size: 1rem; border: 1px solid #8884;
+  textarea { width: 100%; padding: 10px; font-size: max(16px, 1rem); border: 1px solid #8884;
     border-radius: 8px; box-sizing: border-box; margin: 8px 0; font-family: inherit; resize: vertical; }
   .cw-head { display: flex; align-items: center; justify-content: space-between; }
   .cw-head h2 { margin-bottom: 8px; }
@@ -107,7 +107,7 @@
   .language-switch select { width: auto; min-width: 105px; margin: 0; padding: 9px 28px 9px 10px;
     font-size: .82rem; }
   @media (max-width: 560px) {
-    body { padding: 14px; font-size: 17px; }
+    body { padding: 14px; font-size: 1.0625rem; }
     .settings-row, .resume-grid { grid-template-columns: 1fr; }
     .project-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .project-grid button.proj { padding: 11px 8px; font-size: .88rem; }
