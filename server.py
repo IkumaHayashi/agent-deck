@@ -6369,8 +6369,8 @@ SIDEBAR_CSS = r"""
     color: inherit; text-decoration: none; }
   #decision-queue .dq-empty { margin: 0; color: #8b949e; font-size: .84rem; }
   #decision-queue .dq-inbox { display: flex; justify-content: space-between; align-items: center;
-    margin: 0; padding: 8px 0; border-top: 1px solid #30363d; color: #f0a8a4;
-    font-size: .86rem; text-decoration: none; }
+    margin: 0; padding: 8px 0; border: 0; border-top: 1px solid #30363d; border-radius: 0;
+    background: none; color: #f0a8a4; font-size: .86rem; text-decoration: none; }
   #decision-queue .dq-inbox:first-child { border-top: 0; }
   #decision-queue .dq-inbox + .dq-row { border-top: 1px solid #30363d; }
   #decision-queue a.dq-inbox::after { content: "↗"; font-size: .9rem; line-height: 1; }
