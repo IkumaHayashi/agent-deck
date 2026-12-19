@@ -56,6 +56,7 @@
         <p class="readonly-note">セキュリティに関わるため、この画面では確認のみできます。変更は設定ファイルを編集してください。</p>
         <div class="setting-card">
           <label class="field-block"><strong>AI使用量コマンド</strong><small>サイドバー下部へ表示する使用量JSONを標準出力するコマンドです。</small><input value="{usage_command}" placeholder="未設定" readonly></label>
+          <label class="field-block"><strong>受信箱コマンド</strong><small>判断待ち欄に件数とリンクを出す外部の受信箱のJSONを標準出力するコマンドです。</small><input value="{decision_inbox_command}" placeholder="未設定" readonly></label>
           <div class="field-group"><h3>Chatwork</h3>
             <label class="field-block"><strong>アカウントID</strong><input value="{chatwork_account_id}" placeholder="未設定" readonly></label>
             <label class="field-block"><strong>tokenファイル</strong><small>token自体ではなく、保存済みファイルのパスです。</small><input value="{chatwork_token_path}" readonly></label>

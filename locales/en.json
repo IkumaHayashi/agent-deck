@@ -37,6 +37,8 @@
   "セキュリティに関わるため、この画面では確認のみできます。変更は設定ファイルを編集してください。": "For security, these values are read-only here. Edit the configuration file to change them.",
   "AI使用量コマンド": "AI usage command",
   "サイドバー下部へ表示する使用量JSONを標準出力するコマンドです。": "A command that outputs usage JSON for the bottom of the sidebar.",
+  "受信箱コマンド": "Inbox command",
+  "判断待ち欄に件数とリンクを出す外部の受信箱のJSONを標準出力するコマンドです。": "A command that outputs JSON for an external inbox whose count and link appear with the decisions.",
   "未設定": "Not configured",
   "アカウントID": "Account ID",
   "tokenファイル": "Token file",

@@ -68,5 +68,8 @@
 
   "_usage_command": "AI使用量をサイドバー下部に表示（任意）。{\"providers\": [{\"name\", \"ok\", \"rows\": [{\"label\", \"percent\", \"reset_label\", \"level\"}]}]} 形式のJSONを標準出力へ出すコマンド。結果は5分キャッシュされる",
   "_usage_command_bundled": "同梱の参考実装を使う場合: \"python3 ~/agent-deck/tools/ai-usage.py\"（非公開APIに依存。README参照）",
-  "usage_command": null
+  "usage_command": null,
+
+  "_decision_inbox_command": "判断待ち欄に外部の受信箱を足す（任意）。{\"text\": \"受信箱 未3\", \"count\": 3, \"url\": \"obsidian://open?...\"} 形式のJSONを標準出力へ出すコマンド。count が1以上のとき1行出し、押すと url を開く。結果は1分キャッシュされる",
+  "decision_inbox_command": null
 }

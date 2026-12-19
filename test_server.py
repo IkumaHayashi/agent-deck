@@ -5080,5 +5080,111 @@ class NewSessionIdTests(unittest.TestCase):
             )
 
 
+class DecisionInboxTest(unittest.TestCase):
+    INBOX = {
+        "text": "受信箱 未3（✋2）",
+        "count": 3,
+        "url": "obsidian://open?vault=a&file=inbox%2Fb",
+    }
+
+    def setUp(self):
+        self.cache = {"data": None, "at": 0.0, "running": False}
+        patches = (
+            mock.patch.object(server, "DECISION_INBOX_COMMAND", "inbox --json"),
+            mock.patch.object(server, "DECISION_INBOX_CACHE", self.cache),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_command(self, stdout):
+        with mock.patch.object(
+            server.subprocess, "run", return_value=SimpleNamespace(stdout=stdout)
+        ) as run:
+            server.refresh_decision_inbox()
+        return run
+
+    def test_count_and_link_are_shown_until_the_cache_expires(self):
+        run = self.run_command(json.dumps(self.INBOX))
+        self.assertEqual("inbox --json", run.call_args.args[0])
+        with mock.patch.object(server.threading, "Thread") as thread:
+            self.assertEqual(self.INBOX, server.decision_inbox())
+        thread.assert_not_called()
+        self.assertFalse(self.cache["running"])
+
+    def test_stale_cache_is_refreshed_in_background_once(self):
+        self.cache.update(data=dict(self.INBOX), at=0.0)
+        with mock.patch.object(server.threading, "Thread") as thread:
+            # 取り直しを待たずに今の件数を返し、重ねて取り直さない
+            self.assertEqual(3, server.decision_inbox()["count"])
+            self.assertEqual(3, server.decision_inbox()["count"])
+        thread.assert_called_once()
+        self.assertIs(server.refresh_decision_inbox, thread.call_args.kwargs["target"])
+
+    def test_zero_count_hides_the_row(self):
+        self.run_command(json.dumps({**self.INBOX, "text": "受信箱 未0", "count": 0}))
+        self.assertIsNone(server.decision_inbox())
+
+    def test_failed_command_hides_the_row(self):
+        self.cache.update(data=dict(self.INBOX), at=0.0)
+        self.run_command("Traceback ...")
+        self.assertIsNone(server.decision_inbox())
+        self.assertFalse(self.cache["running"])
+
+    def test_not_configured_runs_nothing(self):
+        with (
+            mock.patch.object(server, "DECISION_INBOX_COMMAND", ""),
+            mock.patch.object(server.threading, "Thread") as thread,
+        ):
+            self.assertIsNone(server.decision_inbox())
+        thread.assert_not_called()
+
+    def test_script_links_are_dropped(self):
+        for url in ("javascript:alert(1)", " JavaScript:alert(1)", "data:text/html,x"):
+            data = server.normalize_decision_inbox({**self.INBOX, "url": url})
+            self.assertEqual("", data["url"], url)
+        data = server.normalize_decision_inbox({"count": "2", "url": "https://x"})
+        self.assertEqual({"text": "2", "count": 2, "url": "https://x"}, data)
+        self.assertIsNone(server.normalize_decision_inbox({"count": "many"}))
+        self.assertIsNone(server.normalize_decision_inbox(["受信箱"]))
+
+    def test_sidebar_api_carries_the_inbox(self):
+        handler = object.__new__(server.Handler)
+        handler.path = "/api/sidebar"
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.headers = {}
+        handler._json = mock.Mock()
+        with (
+            mock.patch.object(server, "managed_sessions", return_value=[]),
+            mock.patch.object(server, "decision_inbox", return_value=self.INBOX),
+        ):
+            handler.do_GET()
+        body = handler._json.call_args.args[0]
+        self.assertEqual(self.INBOX, body["inbox"])
+        self.assertEqual([], body["items"])
+
+    def test_list_page_draws_the_inbox_row(self):
+        self.assertIn("renderDecisionQueue(data.items, data.inbox)", server.SIDEBAR_JS)
+        self.assertIn('link.className = "dq-inbox"', server.SIDEBAR_JS)
+        # 押して開くのは a 要素の href だけで、本文は textContent で入れる
+        self.assertIn("link.textContent = inbox.text", server.SIDEBAR_JS)
+
+    def test_settings_page_shows_the_command_read_only(self):
+        config = {"decision_inbox_command": "inbox --json"}
+        with (
+            mock.patch.object(server, "load_config", return_value=config),
+            mock.patch.object(server, "managed_sessions", return_value=[]),
+        ):
+            page = server.render_settings("en")
+        self.assertIn("Inbox command", page)
+        self.assertIn(
+            'value="inbox --json" placeholder="Not configured" readonly', page
+        )
+        result = server.settings_config_from_form(
+            {"decision_inbox_command": ["malicious"]}, dict(config)
+        )
+        self.assertEqual("inbox --json", result["decision_inbox_command"])
+
+
 if __name__ == "__main__":
     unittest.main()

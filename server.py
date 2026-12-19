@@ -5624,6 +5624,61 @@ def usage_data():
         return data
 
 
+# 判断待ち欄に外部の受信箱を足す（任意機能）。config の decision_inbox_command に、
+# {"text": "受信箱 未3（✋2）", "count": 3, "url": "obsidian://open?..."} の形のJSONを
+# 標準出力へ出すコマンドを設定すると、count が1以上のとき判断待ち欄に1行出す。
+DECISION_INBOX_COMMAND = CONFIG.get("decision_inbox_command", "")
+DECISION_INBOX_TTL_SEC = 60
+DECISION_INBOX_CACHE = {"data": None, "at": 0.0, "running": False}
+DECISION_INBOX_LOCK = threading.Lock()
+# 押したときに開くURL。スクリプトを動かせるスキームは通さない
+UNSAFE_LINK_SCHEMES = {"javascript", "data", "vbscript"}
+
+
+def normalize_decision_inbox(data):
+    """コマンドの出力を {"text", "count", "url"} にそろえる。形が違えば None。"""
+    if not isinstance(data, dict):
+        return None
+    try:
+        count = int(data.get("count") or 0)
+    except (TypeError, ValueError):
+        return None
+    text = str(data.get("text") or "").strip()[:120]
+    url = str(data.get("url") or "").strip()
+    if urllib.parse.urlsplit(url).scheme.lower() in UNSAFE_LINK_SCHEMES:
+        url = ""
+    return {"text": text or str(count), "count": count, "url": url}
+
+
+def refresh_decision_inbox():
+    try:
+        result = subprocess.run(
+            DECISION_INBOX_COMMAND,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        data = normalize_decision_inbox(json.loads(result.stdout))
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        data = None  # 取れないときは古い件数を出し続けず、欄から外す
+    with DECISION_INBOX_LOCK:
+        DECISION_INBOX_CACHE.update(data=data, at=time.time(), running=False)
+
+
+def decision_inbox():
+    """判断待ち欄に出す受信箱。件数が0・未設定なら None。古ければ裏で取り直す。"""
+    if not DECISION_INBOX_COMMAND:
+        return None
+    with DECISION_INBOX_LOCK:
+        stale = time.time() - DECISION_INBOX_CACHE["at"] >= DECISION_INBOX_TTL_SEC
+        if stale and not DECISION_INBOX_CACHE["running"]:
+            DECISION_INBOX_CACHE["running"] = True
+            threading.Thread(target=refresh_decision_inbox, daemon=True).start()
+        data = DECISION_INBOX_CACHE["data"]
+    return data if data and data["count"] > 0 else None
+
+
 def localize_usage_data(data, language):
     """使用量JSONの既知ラベルだけを翻訳し、provider固有の値は保持する。"""
     if language == "ja" or not isinstance(data, dict):
@@ -6313,6 +6368,13 @@ SIDEBAR_CSS = r"""
   #decision-queue a.dq-open { margin: 0; padding: 0; border: 0; background: none;
     color: inherit; text-decoration: none; }
   #decision-queue .dq-empty { margin: 0; color: #8b949e; font-size: .84rem; }
+  #decision-queue .dq-inbox { display: flex; justify-content: space-between; align-items: center;
+    margin: 0; padding: 8px 0; border-top: 1px solid #30363d; color: #f0a8a4;
+    font-size: .86rem; text-decoration: none; }
+  #decision-queue .dq-inbox:first-child { border-top: 0; }
+  #decision-queue .dq-inbox + .dq-row { border-top: 1px solid #30363d; }
+  #decision-queue a.dq-inbox::after { content: "↗"; font-size: .9rem; line-height: 1; }
+  #decision-queue a.dq-inbox:hover { color: #b6d7ff; }
   /* 判断待ちページ（/decisions）: 判断待ちだけを全幅で出す */
   body.decisions-view aside { width: 100%; flex: 1; border-right: none; }
   body.decisions-view .launcher-pane, body.decisions-view #global-search,
@@ -6332,6 +6394,7 @@ SIDEBAR_CSS = r"""
   body:not(.decisions-view) #decision-queue a.dq-open::after { content: "›";
     font-size: 1.1rem; line-height: 1; }
   body:not(.decisions-view) #decision-queue .dq-row { display: none; }
+  body:not(.decisions-view) #decision-queue .dq-inbox { padding: 10px 12px; }
   aside .filter-toggle { display: flex; align-items: center; gap: 6px; margin: 2px 0 8px;
     color: #8b949e; font-size: .85rem; cursor: pointer; user-select: none; }
   aside .filter-toggle input { accent-color: #f85149; }
@@ -7087,13 +7150,22 @@ SIDEBAR_JS = r"""
   }
   // 判断待ち一覧（一覧ページのみ）。要対応と選択待ちを古い順に並べる。
   const decisionQueue = document.getElementById("decision-queue");
-  function renderDecisionQueue(items) {
+  // 外部の受信箱（decision_inbox_command）。件数があるときだけ1行出し、押すと受信箱を開く。
+  function decisionInboxLink(inbox) {
+    const link = document.createElement(inbox.url ? "a" : "span");
+    link.className = "dq-inbox";
+    if (inbox.url) link.href = inbox.url;
+    link.textContent = inbox.text;
+    return link;
+  }
+  function renderDecisionQueue(items, inbox) {
     if (!decisionQueue) return;
     const pending = items.filter(item => item.status_class === "need" || item.status_class === "ask")
       .sort((a, b) => a.name.localeCompare(b.name));
     const decisionsView = document.body.classList.contains("decisions-view");
-    decisionQueue.hidden = !pending.length && !decisionsView;
+    decisionQueue.hidden = !pending.length && !inbox && !decisionsView;
     if (!pending.length) {
+      if (inbox) { decisionQueue.replaceChildren(decisionInboxLink(inbox)); return; }
       if (!decisionsView) { decisionQueue.replaceChildren(); return; }
       const empty = document.createElement("p");
       empty.className = "dq-empty";
@@ -7155,7 +7227,7 @@ SIDEBAR_JS = r"""
       }
       return row;
     });
-    decisionQueue.replaceChildren(heading, ...rows);
+    decisionQueue.replaceChildren(heading, ...(inbox ? [decisionInboxLink(inbox)] : []), ...rows);
   }
   async function refreshSidebar() {
     try {
@@ -7168,7 +7240,7 @@ SIDEBAR_JS = r"""
         location.reload();
         return;
       }
-      renderDecisionQueue(data.items);
+      renderDecisionQueue(data.items, data.inbox);
       // メニュー操作中とドラッグ中はカードを差し替えない。
       if (!positionMenu.hidden || projectDragPending || draggedProject) return;
       // 手動配置だけを優先し、各グループ内ではAPIの順序を保つ。
@@ -9763,6 +9835,7 @@ def render_settings(language="ja"):
         extra_rows=_settings_project_rows(config, "extra_projects", "extra", language),
         recent_dirs=lines("recent_dirs"),
         usage_command=value("usage_command"),
+        decision_inbox_command=value("decision_inbox_command"),
         chatwork_account_id=html.escape(
             "" if chatwork.get("account_id") is None else str(chatwork["account_id"]),
             quote=True,
@@ -10354,7 +10427,9 @@ class Handler(BaseHTTPRequestHandler):
                         "decision": decision_summary(entry, status_class),
                     }
                 )
-            return self._json({"items": items, "boot": BOOT_ID})
+            return self._json(
+                {"items": items, "inbox": decision_inbox(), "boot": BOOT_ID}
+            )
         links_match = re.fullmatch(
             r"/api/sessions/(agent-[A-Za-z0-9_.-]+)/links", parsed.path
         )
