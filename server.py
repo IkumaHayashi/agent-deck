@@ -654,7 +654,7 @@ def models_for_tool(tool, *, cached=False):
         )
         if discovered:
             return [("default", "デフォルト"), *discovered]
-    # shell セッションなどモデルを持たないツールは選択肢なし。
+    # モデルを持たないツール（旧版が開いたシェルのセッションなど）は選択肢なし。
     return DEFAULT_MODELS.get(tool, [])
 
 
@@ -725,37 +725,6 @@ def list_other_projects():
         if os.path.isdir(path) and path not in pinned_paths:
             items.append((name, path))
     return items
-
-
-def launch_shell_command(cwd, command):
-    """管理対象の tmux セッションでコマンドを実行し、セッション名を返す。"""
-    if not command or not command.strip():
-        raise ValueError("実行するコマンドが空です")
-    if len(command) > 20000:
-        raise ValueError("コマンドが長すぎます（20000文字まで）")
-    cwd, error = validate_dir(cwd)
-    if error:
-        raise ValueError(error)
-    session = f"agent-shell-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
-    result = tmux_run(
-        "new-session",
-        "-d",
-        "-s",
-        session,
-        "-c",
-        cwd,
-        "--",
-        "/bin/zsh",
-        "-lic",
-        f"{{\n{command}\n}}\nprintf '\\n[コマンドが終了しました]\\n'\nexec /bin/zsh -l",
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "シェルを起動できませんでした")
-    tmux_run("set-option", "-t", session, "@launcher_tool", "shell")
-    tmux_run("set-option", "-t", session, "@launcher_summary", command[:200])
-    tmux_run("set-option", "-t", session, "remain-on-exit", "on")
-    invalidate_session_cache()
-    return session
 
 
 def argv_model(argv):
@@ -7624,20 +7593,24 @@ TERMINAL_PAGE = r"""<!doctype html>
   .bubble li > ul, .bubble li > ol {{ margin: 4px 0; padding-left: 1.5em; }}
   .bubble code {{ padding: 2px 5px; border-radius: 5px; background: #6e768133;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }}
-  .bubble .inline-run {{ display: inline-block; width: auto; flex: none; margin-left: 6px;
-    padding: 2px 8px; border: 1px solid #3d444d; border-radius: 6px; background: #21262d;
-    color: #adbac7; font-size: .75rem; vertical-align: 1px; cursor: pointer; }}
-  .bubble .inline-run:hover {{ background: #30363d; border-color: #6e7681; color: #e6edf3; }}
   .bubble pre {{ margin: 12px 0; padding: 13px; overflow-x: auto; border: 1px solid #30363d;
     border-radius: 9px; background: #010409; white-space: pre; }}
   .bubble pre code {{ padding: 0; background: none; font-size: .88rem; }}
-  .bubble .code-run {{ position: relative; }}
-  .bubble .code-run pre {{ padding-right: 150px; }}
-  .bubble .code-actions {{ position: absolute; top: 21px; right: 9px; display: flex; gap: 6px; }}
-  .bubble .code-run .run {{ padding: 4px 10px;
+  .bubble code.copyable {{ cursor: pointer; -webkit-tap-highlight-color: #58a6ff55; }}
+  .bubble code.copyable:active {{ background: #58a6ff55; }}
+  @media (hover: hover) {{
+    .bubble code.copyable:hover {{ background: #6e768166; }}
+  }}
+  .bubble .code-block {{ position: relative; isolation: isolate; margin: 12px 0; }}
+  .bubble .code-block pre {{ margin: 0; padding-right: 100px; }}
+  /* 長いコードの途中を読んでいても押せるよう、ボタンは見えている範囲の上端に留める */
+  .bubble .code-actions {{ position: absolute; z-index: 1; top: 0; right: 0; bottom: 0;
+    padding: 7px 8px 7px 0; box-sizing: border-box; pointer-events: none; }}
+  .bubble .code-copy {{ position: sticky; top: 7px; display: block; width: auto; height: 32px; padding: 0 12px;
     font-size: .78rem; border-radius: 7px; border: 1px solid #3d444d; background: #21262d;
-    color: #adbac7; cursor: pointer; }}
-  .bubble .code-run .run:hover {{ background: #30363d; border-color: #6e7681; color: #e6edf3; }}
+    color: #adbac7; cursor: pointer; pointer-events: auto;
+    -webkit-user-select: none; user-select: none; }}
+  .bubble .code-copy:hover {{ background: #30363d; border-color: #6e7681; color: #e6edf3; }}
   .bubble blockquote {{ margin: 10px 0; padding: 2px 0 2px 12px; color: #8b949e;
     border-left: 3px solid #484f58; }}
   .bubble .table-wrap {{ margin: 12px 0; overflow-x: auto; }}
@@ -7678,6 +7651,12 @@ TERMINAL_PAGE = r"""<!doctype html>
     border-color: #58a6ff; background: #1f6feb; color: #fff; border-radius: 8px;
     box-shadow: 0 6px 18px #000a; font-size: .82rem; white-space: nowrap; cursor: pointer; }}
   #selection-quote[hidden] {{ display: none; }}
+  #copy-toast {{ position: fixed; z-index: 95; left: 50%; bottom: 25%; transform: translateX(-50%);
+    box-sizing: border-box; width: max-content; max-width: calc(100vw - 32px); padding: 9px 14px;
+    border: 1px solid #2ea043; border-radius: 9px; background: #12261e; color: #e6edf3;
+    font-size: .875rem; overflow-wrap: anywhere; pointer-events: none; }}
+  #copy-toast.failed {{ border-color: #f85149; background: #2d1517; }}
+  #copy-toast[hidden] {{ display: none; }}
   #status {{ min-height: 20px; color: #8b949e; font-size: .9rem; margin-top: 6px; }}
   .modal {{ position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 20px; background: #000b; }}
   .modal[hidden] {{ display: none; }}
@@ -7742,6 +7721,7 @@ TERMINAL_PAGE = r"""<!doctype html>
   </div>
 </section>
 <button type="button" id="selection-quote" hidden>↩ 選択部分を引用</button>
+<div id="copy-toast" role="status" hidden></div>
 <div id="cli-update" role="status" aria-live="polite" hidden>
   <strong id="cli-update-label"></strong>
   <p id="cli-update-message"></p>
@@ -8650,23 +8630,18 @@ TERMINAL_PAGE = r"""<!doctype html>
     // 素の URL は RFC 3986 の ASCII 文字だけで止める。直後に続く全角の
     // 「」や句読点、地の文をリンクへ巻き込まないため。全角を含む URL は
     // [表示名](URL) 形式なら丸ごとリンクにできる。
-    const tokenPattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+)/g;
+    // ``a`b`` のように中にバッククォートを含むコードは、囲みを2つ以上にして書かれる。
+    const tokenPattern = /((`{{2,}})(?!`)[^\n]*?[^`\n]\2(?!`)|`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+)/g;
     let cursor = 0;
     for (const match of text.matchAll(tokenPattern)) {{
       if (match.index > cursor) target.append(document.createTextNode(text.slice(cursor, match.index)));
       const token = match[0];
       if (token.startsWith("`")) {{
-        const value = token.slice(1, -1);
-        const code = document.createElement("code"); code.textContent = value; target.append(code);
-        // 文章中でも `! command` / `$ command` と明示されたものは、その場で実行できる。
-        if (/^[!$]\s+\S/.test(value) && !document.body.classList.contains("readonly")) {{
-          const run = document.createElement("button");
-          run.type = "button"; run.className = "inline-run"; run.textContent = "▶ 実行";
-          run.addEventListener("click", event => {{
-            event.stopPropagation(); runCommand(value.replace(/^[!$]\s+/, ""));
-          }});
-          target.append(run);
-        }}
+        const ticks = token.match(/^`+/)[0].length;
+        let value = token.slice(ticks, -ticks);
+        if (ticks > 1 && /^ .*\S.* $/.test(value)) value = value.slice(1, -1);
+        const code = document.createElement("code"); code.textContent = value;
+        makeCodeCopyable(code, value); target.append(code);
       }} else if (token.startsWith("**")) {{
         // 太字の中の URL やインラインコードもリンク化・装飾したいので再帰する
         const strong = document.createElement("strong"); appendInlineMarkdown(strong, token.slice(2, -2)); target.append(strong);
@@ -8714,49 +8689,74 @@ TERMINAL_PAGE = r"""<!doctype html>
     const name = document.createElement("span"); name.className = "image-name";
     name.textContent = imageName(path);
     const fullPath = document.createElement("code"); fullPath.className = "image-path";
-    fullPath.textContent = path;
+    fullPath.textContent = path; makeCodeCopyable(fullPath, path);
     caption.append(name, fullPath); card.append(img, caption); target.append(card);
   }}
-  function shellCommand(language, lines) {{
-    // 出力の貼り付けを誤って実行しないよう、複数行はシェルだと明示された
-    // コードブロックだけ、言語指定なしは ! / $ で始まる1行だけに限る。
-    const body = lines.filter(line => line.trim());
-    if (!body.length) return "";
-    if (/^(sh|bash|zsh|shell)$/i.test(language || "")) return lines.join("\n").trim();
-    if (body.length !== 1) return "";
-    const line = body[0].trim();
-    return /^[!$]\s/.test(line) ? line.replace(/^[!$]\s+/, "") : "";
-  }}
-  function copyText(text, button) {{
-    // http 配信では navigator.clipboard が使えないので textarea 経由で書く
+  async function copyText(text) {{
+    // navigator.clipboard は https か localhost でしか使えない。http 配信のときと
+    // 拒否されたときは textarea 経由で書く。
+    if (navigator.clipboard && window.isSecureContext) {{
+      try {{ await navigator.clipboard.writeText(text); return true; }}
+      catch (error) {{ /* textarea 経由へ */ }}
+    }}
+    const focused = document.activeElement;
     const scratch = document.createElement("textarea");
-    scratch.value = text; scratch.style.position = "fixed"; scratch.style.opacity = "0";
-    document.body.append(scratch); scratch.focus(); scratch.select();
+    // readonly は iPhone でキーボードを開かせないため、16px は画面を拡大させないため。
+    scratch.value = text; scratch.readOnly = true;
+    scratch.style.cssText = "position:fixed;top:0;left:0;opacity:0;font-size:16px";
+    document.body.append(scratch);
+    scratch.focus({{preventScroll: true}}); scratch.setSelectionRange(0, text.length);
     let copied = false;
     try {{ copied = document.execCommand("copy"); }} catch (error) {{ copied = false; }}
     scratch.remove();
-    button.textContent = copied ? "✓ コピー済" : "コピー失敗";
-    setTimeout(() => {{ button.textContent = "コピー"; }}, 1600);
+    if (focused && focused !== document.body) focused.focus({{preventScroll: true}});
+    return copied;
   }}
-  function decorateCode(pre, language, lines) {{
-    const wrap = document.createElement("div"); wrap.className = "code-run";
-    const actions = document.createElement("div"); actions.className = "code-actions";
-    const copy = document.createElement("button");
-    copy.type = "button"; copy.className = "run"; copy.textContent = "コピー";
-    copy.addEventListener("click", () => copyText(lines.join("\n"), copy));
-    actions.append(copy);
-    const command = shellCommand(language, lines);
-    if (command && !document.body.classList.contains("readonly")) {{
-      const run = document.createElement("button");
-      run.type = "button"; run.className = "run"; run.textContent = "▶ シェルで実行";
-      run.addEventListener("click", () => runCommand(command));
-      actions.append(run);
+  const copyToast = document.getElementById("copy-toast");
+  let copyToastTimer = null;
+  function showCopyResult(copied, text) {{
+    // 新着で会話を描き直しても消えないよう、結果は会話の外にも出す。
+    const preview = text.trim().split("\n")[0];
+    copyToast.textContent = copied
+      ? "✓ コピーしました: " + (preview.length > 60 ? preview.slice(0, 59) + "…" : preview)
+      : "コピーできませんでした。長押しで選択してコピーしてください";
+    copyToast.classList.toggle("failed", !copied);
+    copyToast.hidden = false;
+    clearTimeout(copyToastTimer);
+    copyToastTimer = setTimeout(() => {{ copyToast.hidden = true; }}, copied ? 1600 : 4000);
+  }}
+  function makeCodeCopyable(code, text) {{
+    // 文中のコードはボタンを増やさず、コードそのもののタップでコピーする。
+    code.classList.add("copyable"); code.title = "タップでコピー";
+    code.addEventListener("click", async () => {{
+      // ドラッグで一部を選んだときは、選択のほうを優先する。
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed) return;
+      showCopyResult(await copyText(text), text);
+    }});
+  }}
+  function decorateCode(pre, lines) {{
+    const wrap = document.createElement("div"); wrap.className = "code-block";
+    const text = lines.join("\n");
+    if (text.trim()) {{
+      const actions = document.createElement("div"); actions.className = "code-actions";
+      const copy = document.createElement("button");
+      copy.type = "button"; copy.className = "code-copy"; copy.textContent = "コピー";
+      let resetTimer = null;
+      copy.addEventListener("click", async () => {{
+        const copied = await copyText(text);
+        copy.textContent = copied ? "✓ コピー済" : "コピー失敗";
+        showCopyResult(copied, text);
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => {{ copy.textContent = "コピー"; }}, 1600);
+      }});
+      actions.append(copy); wrap.append(actions);
     }}
-    wrap.append(pre, actions); return wrap;
+    wrap.append(pre); return wrap;
   }}
   function renderMarkdown(target, text) {{
     const lines = text.replace(/\r\n/g, "\n").split("\n");
-    let paragraph = [], listStack = [], codeLines = [], inCode = false, codeLanguage = "", codeIndent = 0,
+    let paragraph = [], listStack = [], codeLines = [], inCode = false, codeLanguage = "", codeIndent = 0, codeFence = "```",
       codeTarget = target, lastProse = "";
     const flushParagraph = () => {{
       if (!paragraph.length) return;
@@ -8793,7 +8793,7 @@ TERMINAL_PAGE = r"""<!doctype html>
       const pre = document.createElement("pre"), code = document.createElement("code");
       if (codeLanguage) code.dataset.language = codeLanguage;
       code.textContent = codeLines.join("\n"); pre.append(code);
-      codeTarget.append(decorateCode(pre, codeLanguage, codeLines));
+      codeTarget.append(decorateCode(pre, codeLines));
       inCode = false; codeTarget = target;
     }};
     const tableCells = line => line.trim().replace(/^\|/, "").replace(/\|$/, "")
@@ -8803,31 +8803,46 @@ TERMINAL_PAGE = r"""<!doctype html>
       // `2. ```sh` のように、リスト項目そのものから始まるコードフェンス。
       // 通常の numbered item として処理すると ``` が文字で表示され、閉じフェンスから
       // 後続の文章すべてがコードブロックになるため、code block を li の子にする。
-      const listFence = !inCode && line.match(/^(\s*)(?:([-*])|(\d+)\.)\s+```(.*)$/);
+      const listFence = !inCode && line.match(
+        /^(\s*)(?:([-*])|(\d+)\.)\s+(`{{3,}}(?=[^`]*$)|~{{3,}})(.*)$/);
       if (listFence) {{
         flushParagraph();
         const indent = listFence[1].replace(/\t/g, "    ").length;
         const li = appendListItem(
           indent, listFence[2] ? "UL" : "OL", "", listFence[3] ? Number(listFence[3]) : 1
         );
-        inCode = true; codeLanguage = listFence[4].trim();
+        inCode = true; codeFence = listFence[4]; codeLanguage = listFence[5].trim();
         codeIndent = indent + (listFence[2] ? 2 : listFence[3].length + 2);
         codeLines = []; codeTarget = li;
         continue;
       }}
-      // リスト内などでインデントされたフェンスもコードブロックとして扱う
-      const fence = line.match(/^(\s{{0,6}})```(.*)$/);
-      if (fence) {{
-        flushParagraph();
-        if (!inCode) {{
-          flushList(); inCode = true; codeLanguage = fence[2].trim();
-          codeIndent = fence[1].length; codeLines = []; codeTarget = target;
-        }} else appendCodeBlock();
+      // リスト内などでインデントされたフェンスもコードブロックとして扱う。
+      // 閉じるのは同じ記号で同じ長さ以上の行だけ。````md の中の ``` は中身として残す。
+      const fence = line.match(/^(\s*)(`{{3,}}(?=[^`]*$)|~{{3,}})(.*)$/);
+      if (fence && !inCode) {{
+        flushParagraph(); flushList(); inCode = true;
+        codeFence = fence[2]; codeLanguage = fence[3].trim();
+        codeIndent = fence[1].length; codeLines = []; codeTarget = target;
         continue;
+      }}
+      if (fence && fence[2].startsWith(codeFence) && !fence[3].trim()
+          && fence[1].length <= codeIndent + 3) {{
+        appendCodeBlock(); continue;
       }}
       if (inCode) {{
         codeLines.push(codeIndent ? line.replace(new RegExp("^\\s{{0," + codeIndent + "}}"), "") : line);
         continue;
+      }}
+      // 引用の中のコードブロックは、続く引用行をまとめて描画する。
+      if (/^\s*>\s*(?:`{{3,}}[^`]*|~{{3,}}.*)$/.test(line)) {{
+        flushParagraph(); flushList();
+        const quoted = [];
+        while (lineIndex < lines.length && /^\s*>/.test(lines[lineIndex])) {{
+          quoted.push(lines[lineIndex].replace(/^\s*> ?/, "")); lineIndex++;
+        }}
+        lineIndex--;
+        const quote = document.createElement("blockquote");
+        renderMarkdown(quote, quoted.join("\n")); target.append(quote); continue;
       }}
       // Markdown のローカル画像参照を Agent Deck が直接配信して表示する。
       // パスに空白や括弧がある場合の `![説明](</path/to/image.png>)` にも対応。
@@ -8940,10 +8955,7 @@ TERMINAL_PAGE = r"""<!doctype html>
         flushList(); paragraph.push(line);
       }}
     }}
-    if (inCode) {{
-      const pre = document.createElement("pre"), code = document.createElement("code");
-      code.textContent = codeLines.join("\n"); pre.append(code); codeTarget.append(pre);
-    }}
+    if (inCode) appendCodeBlock();
     flushParagraph(); flushList();
   }}
   function userCount(messages) {{ return messages.filter(item => item.role === "user").length; }}
@@ -9117,7 +9129,7 @@ TERMINAL_PAGE = r"""<!doctype html>
         // Esc で止めたあとの編集用に、タップで文面を入力欄へ戻せるようにする
         bubble.title = "タップで入力欄にコピーして編集";
         bubble.addEventListener("click", event => {{
-          if (event.target.closest("a, button, img")) return;
+          if (event.target.closest("a, button, img, code.copyable")) return;
           input.value = item.text; syncInput(); input.focus();
           status.textContent = "前のメッセージを入力欄に入れました。編集して送信できます";
           statusMessageUntil = Date.now() + 5000;
@@ -9566,18 +9578,6 @@ TERMINAL_PAGE = r"""<!doctype html>
     try {{ await sendText(sent); }}
     catch (error) {{ input.value = sent; syncInput(); status.textContent = error.message; }}
   }});
-  async function runCommand(command) {{
-    if (!await askConfirm("新しいWebシェルで実行しますか？\n\n" + command)) return;
-    showNavLoading("Webシェルを起動中...");
-    try {{
-      const data = await post(
-        "/api/sessions/" + encodeURIComponent(session) + "/shell", {{command}}
-      );
-      navigateTo("/terminal?session=" + encodeURIComponent(data.session),
-                 "セッションを読み込み中...");
-    }}
-    catch (error) {{ hideNavLoading(); status.textContent = error.message; }}
-  }}
   const enterButton = document.getElementById("enter");
   // pointerdown の preventDefault でテキストボックスのフォーカスを奪わない。
   // 入力中に押されたら TUI へ送らず改行を挿入する（スマホには Shift+Enter がないため）
@@ -10679,7 +10679,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._json({"error": str(exc)}, 500)
         match = re.fullmatch(
-            r"/api/sessions/(agent-[A-Za-z0-9_.-]+)/(input|key|kill|restart|handoff|answer|model|shell|note|pin|position|pull-request|decision)",
+            r"/api/sessions/(agent-[A-Za-z0-9_.-]+)/(input|key|kill|restart|handoff|answer|model|note|pin|position|pull-request|decision)",
             self.path,
         )
         if match:
@@ -10697,14 +10697,6 @@ class Handler(BaseHTTPRequestHandler):
                         session, value, qs.get("enter", ["1"])[0] == "1"
                     )
                     return self._json({"ok": True, "message": message})
-                elif action == "shell":
-                    item = next(
-                        item for item in managed_sessions() if item["name"] == session
-                    )
-                    shell_session = launch_shell_command(
-                        item["cwd"], qs.get("command", [""])[0]
-                    )
-                    return self._json({"ok": True, "session": shell_session})
                 elif action == "note":
                     value = qs.get("note", [""])[0].strip()
                     if len(value) > 1000:
