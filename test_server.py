@@ -496,7 +496,8 @@ class FrontendTemplateTest(unittest.TestCase):
         page = server.localize_source(server.TERMINAL_PAGE, "en")
 
         self.assertIn("Loading conversation...", page)
-        self.assertIn("Run in a new web shell?", page)
+        self.assertIn("✓ Copied: ", page)
+        self.assertIn("Tap to copy", page)
         self.assertIn(r"添付画像[:：]", page)
         self.assertIn('"添付画像: " + data.path', page)
 
@@ -2793,35 +2794,25 @@ class CodexSessionTest(unittest.TestCase):
         self.assertEqual(citation, server.materialize_codex_file_citations(citation))
 
 
-class ShellCommandTest(unittest.TestCase):
-    def test_launches_managed_tmux_shell_with_multiline_command(self):
-        result = SimpleNamespace(returncode=0, stdout="", stderr="")
-        with (
-            tempfile.TemporaryDirectory() as cwd,
-            mock.patch.object(server, "HOME", os.path.realpath(cwd)),
-            mock.patch.object(server, "tmux_run", return_value=result) as tmux,
-            mock.patch.object(server, "invalidate_session_cache"),
-        ):
-            session = server.launch_shell_command(cwd, "npm install\nnpm test")
+class CodeCopyTest(unittest.TestCase):
+    def test_terminal_has_no_command_run_button(self):
+        for text in ("▶", "runCommand", "Webシェル", '"/shell"'):
+            self.assertNotIn(text, server.TERMINAL_PAGE)
+        self.assertFalse(hasattr(server, "launch_shell_command"))
 
-        self.assertRegex(session, r"^agent-shell-\d{8}-\d{6}-[0-9a-f]{8}$")
-        launch = tmux.call_args_list[0].args
-        self.assertEqual("new-session", launch[0])
-        self.assertEqual(os.path.realpath(cwd), launch[launch.index("-c") + 1])
-        self.assertIn("npm install\nnpm test", launch[-1])
+    def test_every_code_block_gets_copy_button(self):
+        page = server.TERMINAL_PAGE
+        # 閉じフェンスがないまま終わるコードも同じ経路で描画する。
+        self.assertIn("if (inCode) appendCodeBlock();", page)
+        self.assertIn("codeTarget.append(decorateCode(pre, codeLines))", page)
 
-    def test_shell_session_has_no_model_choices(self):
+    def test_inline_code_copies_without_refilling_input(self):
+        page = server.TERMINAL_PAGE
+        self.assertIn("makeCodeCopyable(code, value)", page)
+        self.assertIn('closest("a, button, img, code.copyable")', page)
+
+    def test_unknown_tool_has_no_model_choices(self):
         self.assertEqual([], server.models_for_tool("shell"))
-
-    def test_reports_tmux_shell_launch_failure(self):
-        result = SimpleNamespace(returncode=1, stdout="", stderr="start failed")
-        with (
-            tempfile.TemporaryDirectory() as cwd,
-            mock.patch.object(server, "HOME", os.path.realpath(cwd)),
-            mock.patch.object(server, "tmux_run", return_value=result),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "start failed"):
-                server.launch_shell_command(cwd, "npm install")
 
 
 class SessionArtifactTest(unittest.TestCase):
