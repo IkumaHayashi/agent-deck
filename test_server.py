@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import tempfile
+import textwrap
 import unittest
 import urllib.parse
 from types import SimpleNamespace
@@ -4638,6 +4639,8 @@ Esc to cancel · Tab to amend · ctrl+e to explain
             result = server.pending_question("agent-test", "claude")
 
         self.assertEqual(
+            "Permission Required: Bash command "
+            "Auto mode classifier requires confirmation for this command. "
             "Latest blocked action: Blocked by classifier Do you want to proceed?",
             result["question"],
         )
@@ -4645,6 +4648,221 @@ Esc to cancel · Tab to amend · ctrl+e to explain
             ["Yes", "Yes, and don’t ask again for", "No"],
             [choice["label"] for choice in result["choices"]],
         )
+
+    # 許可確認のキー案内が小文字の「esc to cancel」になった版の画面。
+    PERMISSION_DIALOG = """\
+tool: Bash (make build)
+Waiting…
+Permission Required: Tool use
+Creates an isolated worktree (via git or configured hooks) and switches
+the session into it
+> Entering
+> worktree(/tmp/example/sample-app-worktree)
+> permission-root relocation to
+> "/tmp/example/sample-app-worktree
+> " — a model-supplied worktree outside .claude/worktrees/
+Do you want to proceed?
+1. Yes
+2. No
+Select with numbers [1-2]. Then Enter to submit or Escape to cancel:
+tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+"""
+    PERMISSION_QUESTION = (
+        "Permission Required: Tool use "
+        "Creates an isolated worktree (via git or configured hooks) and switches "
+        "the session into it > Entering > worktree(/tmp/example/sample-app-worktree) "
+        '> permission-root relocation to > "/tmp/example/sample-app-worktree '
+        '> " — a model-supplied worktree outside .claude/worktrees/ '
+        "Do you want to proceed?"
+    )
+
+    def assert_permission_dialog(self, screen):
+        self.assertEqual(
+            {
+                "question": self.PERMISSION_QUESTION,
+                "choices": [
+                    {"number": 1, "label": "Yes", "description": ""},
+                    {"number": 2, "label": "No", "description": ""},
+                ],
+                "multi": False,
+            },
+            server.parse_question_screen(screen),
+        )
+
+    def test_parses_permission_dialog_with_lowercase_footer(self):
+        self.assert_permission_dialog(self.PERMISSION_DIALOG)
+
+    def test_parses_permission_dialog_with_wrapped_footer(self):
+        original = self.PERMISSION_DIALOG.splitlines()[-1]
+        reordered = "esc to cancel · tab to amend · ctrl+x r to report unwanted prompt"
+        for footer in (original, reordered):
+            for width in range(20, 80):
+                with self.subTest(footer=footer, width=width):
+                    self.assert_permission_dialog(
+                        self.PERMISSION_DIALOG.replace(
+                            original, "\n".join(textwrap.wrap(footer, width))
+                        )
+                    )
+
+    def test_parses_permission_dialog_on_narrow_screen(self):
+        for width in range(30, 80):
+            with self.subTest(width=width):
+                screen = "\n".join(
+                    row
+                    for line in self.PERMISSION_DIALOG.splitlines()
+                    for row in textwrap.wrap(line, width)
+                )
+                result = server.parse_question_screen(screen)
+                self.assertIsNotNone(result)
+                self.assertEqual(
+                    ["Yes", "No"], [choice["label"] for choice in result["choices"]]
+                )
+
+    def test_previous_permission_dialog_is_not_part_of_question(self):
+        prompt = "Select with numbers [1-2]. Then Enter to submit or Escape to cancel:"
+        notice = "Nothing was chosen. Enter a number between 1 and 2."
+        for previous in (
+            self.PERMISSION_DIALOG,
+            self.PERMISSION_DIALOG.replace("2. No\n", f"2. No\n{notice}\n"),
+            self.PERMISSION_DIALOG.replace("or Escape", "or\nEscape"),
+        ):
+            with self.subTest(previous=previous):
+                screen = previous + (
+                    "続けて確認します。\n"
+                    "対象は検証環境です。\n"
+                    "所要時間は数分です。\n"
+                    "始めてよいですか？\n"
+                    f"1. はい\n2. いいえ\n{prompt}\n"
+                )
+                self.assertEqual(
+                    "続けて確認します。 対象は検証環境です。 所要時間は数分です。 "
+                    "始めてよいですか？",
+                    server.parse_question_screen(screen)["question"],
+                )
+
+    def test_parses_multi_select_on_narrow_screen(self):
+        for width in range(30, 80):
+            with self.subTest(width=width):
+                screen = "\n".join(
+                    row
+                    for line in (
+                        self.NEW_MULTI_DIALOG.replace("Space\nto", "Space to")
+                        + "enter to confirm · esc to cancel"
+                    ).splitlines()
+                    for row in textwrap.wrap(line, width)
+                )
+                result = server.parse_question_screen(screen)
+                self.assertTrue(result["multi"])
+                self.assertEqual(3, len(result["choices"]))
+
+    def test_blank_line_in_permission_does_not_hide_target(self):
+        self.assert_permission_dialog(
+            self.PERMISSION_DIALOG.replace("Do you want", "\nDo you want")
+        )
+
+    def test_older_permission_heading_is_not_part_of_question(self):
+        self.assert_permission_dialog(
+            "Permission Required: Bash command\n以前の説明\n" + self.PERMISSION_DIALOG
+        )
+        self.assert_permission_dialog(self.PERMISSION_DIALOG * 2)
+
+    def test_answered_permission_is_not_part_of_ordinary_question(self):
+        prompt = "Select with numbers [1-2]. Then Enter to submit or Escape to cancel:"
+        for question in (
+            "> Do you want to save the file?",
+            "☐ 保存\nDo you want to save the file?",
+        ):
+            with self.subTest(question=question):
+                screen = f"{self.PERMISSION_DIALOG}{question}\n1. はい\n2. いいえ\n{prompt}\n"
+                shown = server.parse_question_screen(screen)["question"]
+                self.assertIn("Do you want to save the file?", shown)
+                self.assertNotIn("Permission Required:", shown)
+
+    def test_multi_select_notice_is_not_part_of_last_choice(self):
+        notice = (
+            "Nothing was chosen. Enter numbers between 1 and 3, comma- or "
+            "space-separated."
+        )
+        screen = self.NEW_MULTI_DIALOG.replace("3. Other\n", f"3. Other\n{notice}\n")
+        self.assertEqual(
+            "Other", server.parse_question_screen(screen)["choices"][-1]["label"]
+        )
+
+    def test_answered_custom_input_does_not_hide_next_dialog(self):
+        screen = (
+            "Enter text for option 2 (Other), or Escape for the list: 入力済み\n"
+            "続けますか？\n"
+            "1. はい\n"
+            "2. いいえ\n"
+            "Select with numbers [1-2]. Then Enter to submit or Escape to cancel:\n"
+        )
+        result = server.parse_question_screen(screen)
+        self.assertEqual(
+            ["はい", "いいえ"], [choice["label"] for choice in result["choices"]]
+        )
+
+    def test_command_mentioning_prompt_text_is_kept_in_question(self):
+        for command in (
+            "> rg -F 'Select with numbers [1-2]' sample.txt",
+            "cat > sample.txt <<'EOF'\nSelect with numbers [1-2]\nEOF",
+            "cat > sample.txt <<'EOF'\nPermission Required: Tool use\nEOF",
+            "cat > sample.txt <<'EOF'\n☐ Buy milk\nEOF",
+            "cat > sample.txt <<'EOF'\n1. Yes\n2. No\nSelect with numbers [1-2]\nEOF",
+        ):
+            with self.subTest(command=command):
+                screen = self.PERMISSION_DIALOG.replace("> Entering", command)
+                for shown in (screen, screen.replace("Waiting…\n", "")):
+                    self.assertIn(
+                        command.replace("\n", " "),
+                        server.parse_question_screen(shown)["question"],
+                    )
+
+    def test_permission_dialog_keeps_redirect_at_line_start(self):
+        screen = (
+            "Permission Required: Bash command\n"
+            "echo hi\n"
+            "> file.txt\n"
+            "Do you want to proceed?\n"
+            "1. Yes\n"
+            "2. No\n"
+            "Select with numbers [1-2]. Then Enter to submit or Escape to cancel:\n"
+            "tab to amend · esc to cancel\n"
+        )
+        self.assertEqual(
+            "Permission Required: Bash command echo hi > file.txt "
+            "Do you want to proceed?",
+            server.parse_question_screen(screen)["question"],
+        )
+
+    def test_notice_like_choice_label_is_preserved(self):
+        screen = self.PERMISSION_DIALOG.replace(
+            "2. No\n", "2. Nothing was chosen. — Keep the default error text\n"
+        )
+        choice = server.parse_question_screen(screen)["choices"][1]
+        self.assertEqual("Nothing was chosen.", choice["label"])
+        self.assertEqual("Keep the default error text", choice["description"])
+
+    def test_selection_notice_is_not_part_of_last_choice(self):
+        for notice in (
+            "Nothing was chosen. Enter a number between 1 and 2.",
+            "Nothing was chosen. Enter a number\nbetween 1 and 2.",
+            '"9" isn\'t an option. Enter a number between 1 and 2.',
+        ):
+            with self.subTest(notice=notice):
+                self.assert_permission_dialog(
+                    self.PERMISSION_DIALOG.replace("2. No\n", f"2. No\n{notice}\n")
+                )
+
+    def test_quoted_permission_dialog_is_not_a_question(self):
+        for text in (
+            "以上が前回の確認でした。",
+            "前回は tab to amend · esc to cancel と表示されました。",
+            "This was an example",
+        ):
+            with self.subTest(text=text):
+                for dialog in (self.PERMISSION_DIALOG, self.MCP_DIALOG):
+                    screen = dialog.rstrip("\n") + "\n" + text + "\n"
+                    self.assertIsNone(server.parse_question_screen(screen))
 
 
 class WaitClassifierTest(unittest.TestCase):
