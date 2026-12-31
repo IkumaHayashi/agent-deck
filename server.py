@@ -1529,7 +1529,15 @@ def session_running(name, tool=None):
 SELECTION_PROMPT = (
     r"Enter selection(?P<old_multi>s)?\b[^\[]*\[1-(?P<old_count>\d+)\]"
     r"|Select with numbers \[1-(?P<count>\d+)\]"
-    r"(?P<multi> \(comma- or space-separated)?"
+    r"(?P<multi> \(comma-)?"
+)
+
+
+FULL_SELECTION_PROMPT = (
+    r"Select with numbers \[1-\d+\]"
+    r"(?:(?: or up / down arrow keys)?\. Then"
+    r"| \(comma- or space- ?separated for several\)\. Then Space to toggle,)"
+    r" Enter to submit or Escape to cancel:"
 )
 
 
@@ -1543,9 +1551,62 @@ def match_selection_prompt(line):
     return bool(match.group("old_multi")), int(match.group("old_count"))
 
 
+# 番号を選ばずに Enter を押したときなどに、最後の選択肢とプロンプトの間へ
+# 差し込まれる案内。選択肢の折り返しではないので、ラベルに含めない。
+SELECTION_NOTICE = (
+    r"""(?:(?:Nothing was chosen\.|"[^"]*" isn't an option\.)"""
+    r""" Enter (?:a number|numbers) between 1 and \d+"""
+    r"""(?:, comma- or space- ?separated)?\.\s*)+"""
+)
+
+
+def drop_selection_notice(wrapped):
+    """最後の選択肢に続く行から、選び直しを促す案内の行を除く。"""
+    for index in range(len(wrapped)):
+        if re.fullmatch(SELECTION_NOTICE, " ".join(wrapped[index:])):
+            return wrapped[:index]
+    return wrapped
+
+
 def is_tab_bar(line):
     """複数質問のタブバー行（← ☐ タブ名  ✔ Submit →）か。"""
     return "✔ Submit" in line or (line.startswith("←") and "→" in line)
+
+
+def is_key_hint_text(text):
+    """「tab to amend · … · esc to cancel」のようなキー案内だけの文字列か。
+
+    大文字・小文字や並ぶ項目は版によって変わるため、項目ごとの形で見分ける。
+    """
+    hints = [hint.strip() for hint in text.lower().split("·")]
+    return all(
+        re.fullmatch(r"[!-~↑↓←→]+(?: [!-~])? to [a-z' -]{1,40}", hint) for hint in hints
+    ) and any(
+        hint in {"enter to confirm", "esc to cancel", "escape to cancel"}
+        for hint in hints
+    )
+
+
+def is_key_hint_footer(rows):
+    """残りの行が、折り返されたキー案内だけでできているか。
+
+    案内として完成した後に「·」で始まらない行が続けば、別の文章とみなす。
+    """
+    # 案内は数行に収まる。長い会話の全履歴を渡されても無駄に調べない。
+    if len(rows) > 8:
+        return False
+    for end in range(1, len(rows) + 1):
+        text = " ".join(rows[:end]).lower()
+        if is_key_hint_text(text):
+            if end == len(rows):
+                return True
+            # 「to report unwanted prompt」は途中で切れても案内の形になる。
+            report_continues = re.search(
+                r"to report(?: unwanted)?$", text
+            ) and re.match(r"(?:unwanted|prompt)\b", rows[end].lower())
+            if not rows[end].startswith("·") and not report_continues:
+                return False
+    return False
 
 
 def dialog_is_foreground(lines, prompt_index):
@@ -1553,12 +1614,25 @@ def dialog_is_foreground(lines, prompt_index):
 
     会話に引用された「Select with numbers [1-N]」等のテキストは、下に本文や
     入力欄・フッターが続くので、これで本物と区別できる。本物のダイアログの
-    下は空行か「Enter to confirm · Esc to cancel」のキー案内、折り返された
-    プロンプト末尾（「Then Enter to submit or Escape to cancel:」等）だけ。
+    下は空行かキー案内（「Enter to confirm · Esc to cancel」等。幅が狭いと
+    途中で折り返される）、折り返されたプロンプト末尾（「Then Enter to submit
+    or Escape to cancel:」等）だけ。
     """
-    for line in lines[prompt_index + 1 :]:
-        text = line.strip()
-        if text and not any(
+    rows = [line.strip() for line in lines[prompt_index + 1 :] if line.strip()]
+    # 幅が狭いと「… Escape to」「cancel:」のように分かれるので、先につなぐ。
+    # 別のダイアログを巻き込まないよう、選択プロンプトの定型文になる場合に限る。
+    prompt = lines[prompt_index].strip()
+    for index, text in enumerate(rows[:6]):
+        if prompt.endswith(":"):
+            break
+        prompt += " " + text
+        if re.fullmatch(FULL_SELECTION_PROMPT, prompt):
+            rows = rows[index + 1 :]
+            break
+    for index, text in enumerate(rows):
+        if is_key_hint_footer(rows[index:]):
+            return True
+        if not any(
             marker in text
             for marker in (
                 "Enter to confirm",
@@ -1619,10 +1693,48 @@ def parse_confirm_screen(lines):
     return {"question": question, "choices": choices, "multi": False}
 
 
+def permission_text_above_choices(lines, row):
+    """許可確認なら、見出しから選択肢の直上までの全文を返す。違えば空文字。
+
+    何を許可するかを隠さないよう、本文中の空行も越えて見出しを探す。見出しは
+    「Waiting…」の直後に出るので、コマンド本文にある同じ文字列とはそれで区別
+    する。行頭の「>」は引用記号かリダイレクトか見分けられないので残す。
+    """
+    texts = [line.strip() for line in lines[: row + 1] if line.strip()]
+    # 許可確認の問いは引用記号なしで出る。「> 」付きは AskUserQuestion の質問。
+    if (
+        not texts
+        or texts[-1].startswith(">")
+        or "Do you want to " not in " ".join(texts[-4:]) + " "
+    ):
+        return ""
+    headers = [
+        index
+        for index, text in enumerate(texts)
+        if text.startswith("Permission Required:")
+    ]
+    if not headers:
+        return ""
+    after_waiting = [i for i in headers if i and texts[i - 1] == "Waiting…"]
+    # 目印がなければ、許可の対象が欠けないよう一番上の見出しから見せる。
+    block = texts[after_waiting[-1] if after_waiting else headers[0] :]
+    # 回答済みの許可確認の下に別の質問が出ている場合は、許可確認ではない。
+    # コマンド本文にも「☐」はあり得るので、選択プロンプトより下だけを見る。
+    answered = False
+    for text in block:
+        if answered and (is_tab_bar(text) or text.startswith("☐")):
+            return ""
+        answered = answered or re.match(SELECTION_PROMPT, text) is not None
+    return " ".join(block)
+
+
 def question_text_above_choices(lines, row):
     """選択肢の直上から質問文を取り出し、端末用の引用記号を除く。"""
     while row >= 0 and not lines[row].strip():
         row -= 1
+    permission = permission_text_above_choices(lines, row)
+    if permission:
+        return permission
     question_lines = []
     # 新しい表示では質問の各行が「> 」で始まる。この連続ブロック自体が
     # 境界なので、長い質問も省略せず拾い、上のヘッダーや会話を含めない。
@@ -1734,7 +1846,10 @@ def parse_question_screen(screen):
         return parse_confirm_screen(lines)
     if not dialog_is_foreground(lines, prompt_index):
         return parse_confirm_screen(lines)
-    multi, count = match_selection_prompt(lines[prompt_index])
+    # 幅が狭いと複数選択の目印が次の行へ折り返されるので、つないで判定する。
+    multi, count = match_selection_prompt(
+        " ".join(line.strip() for line in lines[prompt_index : prompt_index + 4])
+    )
     # 下から上へ、N. → 1. の順に選択肢を拾う。番号行に挟まれた行は折り返し。
     choices, wrapped = [], []
     expected = count
@@ -1743,6 +1858,8 @@ def parse_question_screen(screen):
         line = lines[row].strip()
         numbered = re.match(rf"^{expected}\.\s+(.*)$", line)
         if numbered:
+            if expected == count:
+                wrapped = drop_selection_notice(wrapped)
             text = " ".join([numbered.group(1).strip()] + wrapped).strip()
             label, _, description = text.partition(" — ")
             choices.append(
