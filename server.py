@@ -1265,6 +1265,15 @@ def kept_image_path(resolved):
     return os.path.join(UPLOAD_DIR, "inline-images", digest[:32] + extension)
 
 
+def complete_image(data):
+    """書き込みの途中で切れていない画像かを、終わりの目印で確かめる。"""
+    if data.startswith(b"RIFF"):
+        return len(data) >= int.from_bytes(data[4:8], "little") + 8
+    if data.startswith(b"GIF8"):
+        return data.endswith(b";")
+    return (b"IEND" if data.startswith(b"\x89PNG") else b"\xff\xd9") in data[-64:]
+
+
 def keep_temp_image(resolved, data):
     """表示した画像が、あとで消える一時フォルダのものなら uploads へ写す。
 
@@ -1279,6 +1288,8 @@ def keep_temp_image(resolved, data):
             # 写せない大きさに差し替わったら、前の画像の控えを見せない
             if os.path.exists(dest):
                 os.unlink(dest)
+            return
+        if not complete_image(data):
             return
         if os.path.exists(dest):
             with open(dest, "rb") as kept:
@@ -1309,15 +1320,19 @@ def find_local_image(path):
 
 
 def previewable_images(paths):
-    """会話に書かれたパスのうち、画像として表示できるものだけを返す。"""
-    available = []
+    """会話に書かれたパスのうち、画像として表示できるものだけを返す。
+
+    large は、スマホなどへ勝手に送らず、押されてから読み込む大きな画像。
+    """
+    found = {"images": [], "large": []}
     for path in dict.fromkeys(paths[:MAX_PREVIEW_PATHS]):
         try:
-            find_local_image(path)
+            resolved, _ = find_local_image(path)
+            large = os.path.getsize(resolved) > MAX_KEPT_IMAGE_BYTES
         except (OSError, ValueError):
             continue
-        available.append(path)
-    return available
+        found["large" if large else "images"].append(path)
+    return found
 
 
 def sent_files_text(payload):
@@ -8900,8 +8915,8 @@ TERMINAL_PAGE = r"""<!doctype html>
     if (!/\.(?:png|jpe?g|gif|webp)/i.test(text)) return found;
     const scan = part => {{
       const plain = part.replace(/\]\(https?:\/\/[^)\s]+\)/g, " ")
-        // 全角は / や = の直後だけ URL の続きとみなす（URL のあとの地の文は残す）
-        .replace(/:\/\/(?:[A-Za-z0-9\-._~:\/?#\[\]@!$&()*+,;=%]*[\/=_\-](?=[^\x00-\x7f])[^\s`<>"'「」『』（）【】、。，→]*|[A-Za-z0-9\-._~:\/?#\[\]@!$&()*+,;=%]*)/g, " ")
+        // 空白か区切りの記号までは URL の続きとみなし、途中をローカルのパスと取り違えない
+        .replace(/:\/\/[^\s`<>"'「」『』（）【】、。，→]*/g, " ")
         .replace(/\*\*([^*\n]+)\*\*/g, " $1 ");
       const pattern = /(^|[^A-Za-z0-9_.\/~\-%@#$&=+\\…}}>)\]*])(~?\/(?!\/)[^\s`"'<>|*?:,，、。：；「」『』（）【】→]{{0,1000}}?\.(?:png|jpe?g|gif|webp))(?![A-Za-z0-9_\/\-]|\.[A-Za-z0-9_])/gi;
       for (const match of plain.matchAll(pattern)) found.push(match[2]);
@@ -8958,7 +8973,13 @@ TERMINAL_PAGE = r"""<!doctype html>
     }};
     const anchor = followChat ? null : Array.from(
       chat.querySelectorAll(".bubble > *, .bubble li, .bubble blockquote > *, .bubble .image-card")
-    ).find(item => !item.matches("ul, ol, .inline-images") && rectOf(item).bottom > top + 1);
+    ).find(item => {{
+      if (item.matches("ul, ol, .inline-images")) return false;
+      const rect = rectOf(item), folded = item.closest(".bubble.collapsed");
+      // 折りたたみで隠れた部分は、読んでいる行ではない
+      return rect.bottom > top + 1
+        && (!folded || folded.getBoundingClientRect().bottom > Math.max(top + 1, rect.top));
+    }});
     const height = chat.scrollHeight, before = anchor ? rectOf(anchor).top : 0;
     chat.style.overflowAnchor = "none";
     change();
@@ -8988,6 +9009,13 @@ TERMINAL_PAGE = r"""<!doctype html>
     img.addEventListener("error", () => {{
       item.failures = (item.failures || 0) + 1;
       item.state = item.failures < 3 ? "missing" : "broken";
+      const next = item.state === "broken"
+        && item.group.items.find(other => other.state === "held" && !other.large);
+      if (next) {{
+        // 出せなかった分の枠は、残りの画像にゆずる
+        showInlineImage(next);
+        changeWhenStill(() => updateInlineImageButton(next.slot, next.group));
+      }}
       scheduleInlineImageCheck(item.group);
     }}, {{once: true}});
   }}
@@ -9016,15 +9044,18 @@ TERMINAL_PAGE = r"""<!doctype html>
     if (!waiting.length || group.checking || Date.now() - group.checked < INLINE_IMAGE_RETRY_MS) return;
     group.checking = true; group.checked = Date.now();
     try {{
-      const available = new Set();
+      const available = new Set(), large = new Set();
       for (let start = 0; start < waiting.length; start += INLINE_IMAGE_CHECK_SIZE) {{
         const part = waiting.slice(start, start + INLINE_IMAGE_CHECK_SIZE);
         const data = await post("/api/local-images", part.map(item => ["path", item.path]));
         data.images.forEach(path => available.add(path));
+        data.large.forEach(path => large.add(path));
       }}
       let room = INLINE_IMAGE_LIMIT - group.items.filter(
         item => item.state === "shown" || item.state === "loading").length;
       for (const item of waiting) {{
+        item.large = large.has(item.path);
+        if (item.large) item.state = "held";
         if (!available.has(item.path)) continue;
         if (room-- > 0) showInlineImage(item); else item.state = "held";
       }}
@@ -11019,7 +11050,7 @@ class Handler(BaseHTTPRequestHandler):
         except UnicodeDecodeError:
             return self._json({"error": "送信データを読み取れませんでした"}, 400)
         if self.path == "/api/local-images":
-            return self._json({"images": previewable_images(qs.get("path", []))})
+            return self._json(previewable_images(qs.get("path", [])))
         viewed_match = re.fullmatch(
             r"/api/sessions/(agent-[A-Za-z0-9_.-]+)/viewed", self.path
         )

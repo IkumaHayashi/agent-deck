@@ -1636,7 +1636,7 @@ class FrontendTemplateTest(unittest.TestCase):
                     [image, image, fake, root + "/none.png", "a.png", "/\0.png"]
                 )
 
-        self.assertEqual([image], available)
+        self.assertEqual({"images": [image], "large": []}, available)
 
     def serve_local_image(self, path):
         handler = server.Handler.__new__(server.Handler)
@@ -1655,13 +1655,13 @@ class FrontendTemplateTest(unittest.TestCase):
             with mock.patch.object(server, "UPLOAD_DIR", uploads):
                 # 大きさと更新日時が同じまま差し替えられても、最後に見た画像を残す
                 for body in (b"old-image", b"new-image"):
-                    data = b"\x89PNG\r\n\x1a\n" + body
+                    data = b"\x89PNG\r\n\x1a\n" + body + b"IEND"
                     with open(image, "wb") as output:
                         output.write(data)
                     os.utime(image, (1, 1))
                     self.assertEqual((200, data), self.serve_local_image(image))
                 os.unlink(image)
-                self.assertEqual([image], server.previewable_images([image]))
+                self.assertEqual([image], server.previewable_images([image])["images"])
                 self.assertEqual((200, data), self.serve_local_image(image))
                 self.assertEqual(1, len(os.listdir(kept_dir)))
 
@@ -1674,7 +1674,7 @@ class FrontendTemplateTest(unittest.TestCase):
             ):
                 for body in (b"small", b"larger-than-limit"):
                     with open(image, "wb") as output:
-                        output.write(b"\x89PNG\r\n\x1a\n" + body)
+                        output.write(b"\x89PNG\r\n\x1a\n" + body + b"IEND")
                     self.assertEqual(200, self.serve_local_image(image)[0])
                 os.unlink(image)
                 self.assertEqual(404, self.serve_local_image(image)[0])
@@ -1683,9 +1683,9 @@ class FrontendTemplateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             image, uploads = os.path.join(root, "a.png"), os.path.join(root, "up")
             with open(image, "wb") as output:
-                output.write(b"\x89PNG\r\n\x1a\nimage-data")
+                output.write(b"\x89PNG\r\n\x1a\nimage-data-IEND")
             with mock.patch.object(server, "UPLOAD_DIR", uploads):
-                self.assertEqual([image], server.previewable_images([image]))
+                self.assertEqual([image], server.previewable_images([image])["images"])
 
             self.assertFalse(os.path.exists(uploads))
 
@@ -1693,7 +1693,7 @@ class FrontendTemplateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             image, uploads = os.path.join(root, "a.png"), os.path.join(root, "up")
             with open(image, "wb") as output:
-                output.write(b"\x89PNG\r\n\x1a\nimage-data")
+                output.write(b"\x89PNG\r\n\x1a\nimage-data-IEND")
             with (
                 mock.patch.object(server, "UPLOAD_DIR", uploads),
                 mock.patch.object(server, "TEMP_IMAGE_ROOTS", ("/nowhere",)),
@@ -1703,6 +1703,36 @@ class FrontendTemplateTest(unittest.TestCase):
                 self.assertEqual(404, self.serve_local_image(image)[0])
 
             self.assertFalse(os.path.exists(uploads))
+
+    def test_half_written_image_does_not_replace_the_copy(self):
+        with tempfile.TemporaryDirectory() as root:
+            image = os.path.join(root, "a.png")
+            whole = b"\x89PNG\r\n\x1a\nimage-data-IEND"
+            with mock.patch.object(server, "UPLOAD_DIR", os.path.join(root, "up")):
+                for data in (whole, whole[:12]):
+                    with open(image, "wb") as output:
+                        output.write(data)
+                    self.serve_local_image(image)
+                os.unlink(image)
+                self.assertEqual((200, whole), self.serve_local_image(image))
+
+    def test_large_images_are_not_shown_automatically(self):
+        with tempfile.TemporaryDirectory() as root:
+            image = os.path.join(root, "a.png")
+            with open(image, "wb") as output:
+                output.write(b"\x89PNG\r\n\x1a\nimage-data")
+            with mock.patch.object(server, "MAX_KEPT_IMAGE_BYTES", 10):
+                self.assertEqual(
+                    {"images": [], "large": [image]}, server.previewable_images([image])
+                )
+
+    def test_complete_image_accepts_every_supported_type(self):
+        for kind in ("PNG", "JPEG", "GIF", "WEBP"):
+            output = io.BytesIO()
+            Image.new("RGB", (8, 8), "red").save(output, kind)
+            data = output.getvalue()
+            self.assertTrue(server.complete_image(data), kind)
+            self.assertFalse(server.complete_image(data[: len(data) // 2]), kind)
 
     @unittest.skipUnless(shutil.which("node"), "node が必要")
     def test_image_paths_are_collected_from_prose(self):
@@ -1722,7 +1752,7 @@ class FrontendTemplateTest(unittest.TestCase):
             "`/demo/a.png /demo/b.png`": ["/demo/a.png", "/demo/b.png"],
             "https://example.com/demo/a.png": [],
             "https://example.com/b.png→/demo/a.png": ["/demo/a.png"],
-            "https://example.comと/demo/a.png を比較": ["/demo/a.png"],
+            "https://example.com/dir名/demo/a.png": [],
             "https://example.com/あ/demo/a.png": [],
             "[図](https://example.com/demo/a.png)": [],
             "[図](https://example.com/b.png)と/demo/a.pngを比較": ["/demo/a.png"],
