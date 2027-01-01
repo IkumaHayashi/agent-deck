@@ -2511,7 +2511,7 @@ def sidebar_states(items, list_error=""):
             item["name"]: LAST_SIDEBAR_STATES.get(item["name"], unknown)
             for item in items
         }, list_error
-    LAST_SIDEBAR_STATES.clear()
+    # 並行する取得が判定した分を消さないよう、置き換えずに足す。
     LAST_SIDEBAR_STATES.update(states)
     return states, ""
 
@@ -5838,11 +5838,16 @@ def build_sidebar(active, language="ja"):
         '<label class="filter-toggle"><input type="checkbox" id="filter-need">'
         f"{translate('要対応のみ表示', language)}</label>"
     )
-    sidebar += '<div id="side-sessions">'
     sessions, list_error = session_list()
     # 状態判定はログやtmuxを読むので、セッションごとに1回だけ行う。
-    states, _ = sidebar_states(sessions, list_error)
+    states, list_error = sidebar_states(sessions, list_error)
     status = {name: state[:2] for name, state in states.items()}
+    notice = "セッション一覧を取得できません。前回の状態を表示しています"
+    sidebar += (
+        f'<p id="list-notice" role="status"{"" if list_error else " hidden"}>'
+        f"{translate(notice, language)}</p>"
+        '<div id="side-sessions">'
+    )
     groups, later = sidebar_project_groups(sessions)
     for root, items in groups:
         name = os.path.basename(root) or root
@@ -6992,11 +6997,7 @@ SIDEBAR_JS = r"""
   // サイドバーのセッション一覧を定期更新する（状態バッジと最終メッセージ）
   const sideSessions = document.getElementById("side-sessions");
   // 一覧を取得できず、前回の状態を出している間の知らせ
-  const listNotice = document.createElement("p");
-  listNotice.id = "list-notice"; listNotice.hidden = true;
-  listNotice.setAttribute("role", "status");
-  listNotice.textContent = "セッション一覧を取得できません。前回の状態を表示しています";
-  sideSessions?.before(listNotice);
+  const listNotice = document.getElementById("list-notice");
   const positionOrder = {top: 0, normal: 1, later: 2};
   const positionMeta = {
     top: {icon: "📌", label: "先頭に固定"},
@@ -7431,10 +7432,12 @@ SIDEBAR_JS = r"""
   }
   // 判断待ち一覧（一覧ページのみ）。要対応と選択待ちを古い順に並べる。
   const decisionQueue = document.getElementById("decision-queue");
-  function renderDecisionQueue(items) {
+  function renderDecisionQueue(items, stale) {
     if (!decisionQueue) return;
     const pending = items.filter(item => item.status_class === "need" || item.status_class === "ask")
       .sort((a, b) => a.name.localeCompare(b.name));
+    // 状態が分からないだけのときに「判断待ちはありません」と出さない
+    if (stale && !pending.length) return;
     const decisionsView = document.body.classList.contains("decisions-view");
     decisionQueue.hidden = !pending.length && !decisionsView;
     if (!pending.length) {
@@ -7484,6 +7487,8 @@ SIDEBAR_JS = r"""
         done.type = "button";
         done.className = "dq-done";
         done.textContent = "対応済み";
+        // 前回の状態を見て押すと、その後に届いた質問まで対応済みにしてしまう
+        done.disabled = stale;
         done.title = done.ariaLabel = "対応済みにする（次の発言まで一覧から外す）";
         done.addEventListener("click", async () => {
           done.disabled = true;
@@ -7518,8 +7523,7 @@ SIDEBAR_JS = r"""
     return run;
   }
   // 返事が来ないままだと次の取得が始まらないので、本文を読み終えるまでの時間に上限を付ける
-  async function pollJson(url) {
-    const controller = new AbortController();
+  async function pollJson(url, controller = new AbortController()) {
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 60000);
     try {
@@ -7540,9 +7544,8 @@ SIDEBAR_JS = r"""
         location.reload();
         return;
       }
-      listNotice.hidden = !data.list_error;
-      // 一度も取得できていないときに「判断待ちはありません」と出さない
-      if (data.items.length || !data.list_error) renderDecisionQueue(data.items);
+      if (listNotice) listNotice.hidden = !data.list_error;
+      renderDecisionQueue(data.items, Boolean(data.list_error));
       // メニュー操作中とドラッグ中はカードを差し替えない。
       if (!positionMenu.hidden || projectDragPending || draggedProject) return;
       // 手動配置だけを優先し、各グループ内ではAPIの順序を保つ。
@@ -7577,7 +7580,7 @@ SIDEBAR_JS = r"""
         ?.querySelector(".project-drag")?.focus({preventScroll: true});
     } catch (error) {
       // サイドバーは更新失敗しても本体に影響させない
-      listNotice.hidden = false;
+      if (listNotice) listNotice.hidden = false;
     }
   });
   setInterval(refreshSidebar.poll, 5000);
@@ -8984,7 +8987,10 @@ TERMINAL_PAGE = r"""<!doctype html>
     conversationSearchInput.value = "";
     clearConversationSearchHighlights();
     conversationSearchCount.textContent = "";
-    if (reloadLatest) {{ lastMessages = ""; loadChat(); }}
+    if (reloadLatest) {{
+      // 検索結果の取得が途中なら打ち切り、続けて最新の会話を取りに行く
+      lastMessages = ""; chatRequest?.abort(); loadChat();
+    }}
   }}
   document.getElementById("search-toggle").addEventListener("click", openConversationSearch);
   document.getElementById("conversation-search-close").addEventListener("click", closeConversationSearch);
@@ -9898,13 +9904,17 @@ TERMINAL_PAGE = r"""<!doctype html>
       loadChat();
     }} catch (error) {{ status.textContent = error.message; }}
   }}
+  let chatRequest = null;
   const loadChat = singleFlight(async () => {{
     if (globalSearchLanding && lastMessages) return;
+    const searching = globalSearchLanding;
+    chatRequest = new AbortController();
     try {{
       const transcriptUrl = "/api/sessions/" + encodeURIComponent(session) + "/transcript"
         + (globalSearchLanding
           ? "?search=" + encodeURIComponent(initialConversationSearch) : "");
-      const {{response, data}} = await pollJson(transcriptUrl);
+      const {{response, data}} = await pollJson(transcriptUrl, chatRequest);
+      if (searching !== globalSearchLanding) return;
       if (!response.ok) throw new Error(data.error || "会話履歴を取得できませんでした");
       serverMessages = data.messages || [];
       if (data.boot && data.boot !== bootId) {{ location.reload(); return; }}
@@ -9937,6 +9947,7 @@ TERMINAL_PAGE = r"""<!doctype html>
       if (update) generationStatus.hidden = true;
       if (Date.now() >= statusMessageUntil) status.textContent = "接続中";
     }} catch (error) {{
+      if (searching !== globalSearchLanding) return;
       generationStatus.hidden = true;
       status.textContent = error.message;
       if (!lastMessages) {{

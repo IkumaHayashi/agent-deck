@@ -476,12 +476,24 @@ class SessionCacheTest(unittest.TestCase):
         self.assertEqual(last["agent-0"], states["agent-0"])
         self.assertTrue(error)
 
+    def test_initial_sidebar_shows_notice_only_on_failure(self):
+        for error, expected in (("", True), ("tmux の応答がありません", False)):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(server, "session_list", return_value=([], error)),
+            ):
+                sidebar = server.build_sidebar(None)
+            hidden = '<p id="list-notice" role="status" hidden>' in sidebar
+            self.assertEqual(expected, hidden)
+            self.assertIn('id="list-notice"', sidebar)
+
     def test_running_conversation_is_not_offered_for_resume_on_failure(self):
         session_id = "01234567-89ab-cdef-0123-456789abcdef"
         active = {"name": "agent-a", "tool": "claude", "session_id": session_id}
         with (
             tempfile.TemporaryDirectory() as home,
             mock.patch.object(server, "HOME", home),
+            mock.patch.object(server, "RECENT_DIRS", []),
             mock.patch.object(server, "session_list", return_value=([active], "失敗")),
         ):
             project = os.path.join(home, ".claude", "projects", "demo")
