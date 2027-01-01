@@ -432,11 +432,12 @@ class SessionCacheTest(unittest.TestCase):
             ) as decision,
         ):
             server.sidebar_states(items[:1])
-            states = server.sidebar_states(items, "tmux の応答がありません")
+            states, error = server.sidebar_states(items, "tmux の応答がありません")
         status.assert_called_once()
         decision.assert_called_once()
         self.assertEqual(("選択待ち", "ask", "どちらにする？"), states["agent-a"])
         self.assertEqual("状態不明", states["agent-new"][0])
+        self.assertEqual("tmux の応答がありません", error)
 
     def test_failure_during_status_check_stops_and_keeps_last_states(self):
         items = [{"name": "agent-a"}, {"name": "agent-b"}]
@@ -450,10 +451,51 @@ class SessionCacheTest(unittest.TestCase):
             mock.patch.dict(server.LAST_SIDEBAR_STATES, last, clear=True),
             mock.patch.object(server, "sidebar_status", side_effect=check) as status,
         ):
-            states = server.sidebar_states(items)
+            states, error = server.sidebar_states(items)
             self.assertEqual(last, server.LAST_SIDEBAR_STATES)
         status.assert_called_once()
         self.assertEqual(last["agent-a"], states["agent-a"])
+        self.assertEqual("tmux の応答がありません", error)
+
+    def test_swallowed_tmux_timeout_stops_remaining_checks(self):
+        items = [
+            {"name": f"agent-{n}", "tool": "claude", "log_path": ""} for n in range(7)
+        ]
+        last = {"agent-0": ("選択待ち", "ask", "どちらにする？")}
+        with (
+            mock.patch.dict(server.LAST_SIDEBAR_STATES, last, clear=True),
+            mock.patch.dict(server.SESSION_CACHE, {"error": ""}),
+            mock.patch.object(
+                server.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired("tmux", 10),
+            ) as run,
+        ):
+            states, error = server.sidebar_states(items)
+        self.assertEqual(1, run.call_count)
+        self.assertEqual(last["agent-0"], states["agent-0"])
+        self.assertTrue(error)
+
+    def test_running_conversation_is_not_offered_for_resume_on_failure(self):
+        session_id = "01234567-89ab-cdef-0123-456789abcdef"
+        active = {"name": "agent-a", "tool": "claude", "session_id": session_id}
+        with (
+            tempfile.TemporaryDirectory() as home,
+            mock.patch.object(server, "HOME", home),
+            mock.patch.object(server, "session_list", return_value=([active], "失敗")),
+        ):
+            project = os.path.join(home, ".claude", "projects", "demo")
+            os.makedirs(project)
+            log = os.path.join(project, session_id + ".jsonl")
+            with open(log, "w", encoding="utf-8") as output:
+                output.write(
+                    json.dumps(
+                        {"type": "user", "cwd": home, "message": {"content": "依頼"}}
+                    )
+                )
+            self.assertEqual([], server.recent_conversations())
+            with mock.patch.object(server, "session_list", return_value=([], "")):
+                self.assertEqual(1, len(server.recent_conversations()))
 
     def test_previous_list_is_only_for_display(self):
         previous = [{"name": "agent-old"}]
@@ -2754,7 +2796,7 @@ class ConversationSearchTest(unittest.TestCase):
             }
             with (
                 mock.patch.object(server, "HOME", home),
-                mock.patch.object(server, "managed_sessions", return_value=[active]),
+                mock.patch.object(server, "session_list", return_value=([active], "")),
                 mock.patch.object(
                     server, "conversation_search_paths", return_value=[log_path]
                 ),

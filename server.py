@@ -2487,32 +2487,33 @@ LAST_SIDEBAR_STATES = {}
 
 
 def sidebar_states(items, list_error=""):
-    """{セッション名: (状態ラベル, cssクラス, 決めること)} を返す。
+    """({セッション名: (状態ラベル, cssクラス, 決めること)}, 取得失敗の説明) を返す。
 
     一覧を取得できないときは tmux に聞き直さない。応答しない tmux を
     セッションの数だけ待つと、前回の一覧も失敗の知らせも届かなくなる。
     """
-    if list_error:
-        return {
-            item["name"]: LAST_SIDEBAR_STATES.get(
-                item["name"], ("状態不明", "blocked", "")
-            )
-            for item in items
-        }
     states = {}
+    timeouts = tmux_timeouts()
     for item in items:
+        if list_error:
+            break
         text, status_class = sidebar_status(item)
-        states[item["name"]] = (
-            text,
-            status_class,
-            decision_summary(item, status_class),
-        )
-        if SESSION_CACHE["error"]:
-            # 判定中に tmux が応答しなくなった。残りを待たず、失敗中の判定も残さない。
-            return sidebar_states(items, SESSION_CACHE["error"])
+        decision = decision_summary(item, status_class)
+        states[item["name"]] = (text, status_class, decision)
+        # 判定中に tmux が応答しなくなったら、残りを待たずに打ち切る。
+        list_error = SESSION_CACHE["error"]
+        if tmux_timeouts() != timeouts:
+            list_error = "tmux の応答がありません"
+    if list_error:
+        # 途中までの判定は失敗中の値かもしれないので使わない。
+        unknown = ("状態不明", "blocked", "")
+        return {
+            item["name"]: LAST_SIDEBAR_STATES.get(item["name"], unknown)
+            for item in items
+        }, list_error
     LAST_SIDEBAR_STATES.clear()
     LAST_SIDEBAR_STATES.update(states)
-    return states
+    return states, ""
 
 
 def session_transcript(messages, tool):
@@ -4399,7 +4400,9 @@ def recent_conversations(limit=24):
     stat だけで新しい順に並べ、ログ本文を読むのは表示する件数分に留める。
     実行中の tmux セッションに紐付いた会話は、二重起動を防ぐため除外する。
     """
-    sessions = managed_sessions()
+    # 取得に失敗していても前回の一覧で判定する。空とみなすと、起動中の会話を
+    # 終了済みとして再開させてしまう。
+    sessions, _ = session_list()
     active_ids = {item["session_id"] for item in sessions if item["session_id"]}
     active_paths = {item["log_path"] for item in sessions if item.get("log_path")}
     entries = []
@@ -4613,7 +4616,9 @@ def session_messages_around_matches(path, tool, query, history=(), limit=120):
 
 def search_conversations(query, limit=30):
     """実行中・終了済みを含む会話履歴を新しい順に検索する。"""
-    active_items = managed_sessions()
+    # 取得に失敗していても前回の一覧で判定する。空とみなすと、起動中の会話を
+    # 終了済みとして再開させてしまう。
+    active_items, _ = session_list()
     active_by_id = {
         (item["tool"], item.get("session_id")): item
         for item in active_items
@@ -4839,10 +4844,27 @@ def conversation_log_path(tool, cwd, session_id):
     return ""
 
 
+# このスレッドで tmux が時間切れになった回数。呼び出し側の多くは例外を握りつぶして
+# 既定値を返すので、応答しない tmux を何度も待たないための判定に使う
+TMUX_CALLS = threading.local()
+
+
+def tmux_timeouts():
+    return getattr(TMUX_CALLS, "timeouts", 0)
+
+
 def tmux_run(*args, input_text=None, timeout=10):
-    return subprocess.run(
-        [TMUX, *args], input=input_text, capture_output=True, text=True, timeout=timeout
-    )
+    try:
+        return subprocess.run(
+            [TMUX, *args],
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        TMUX_CALLS.timeouts = tmux_timeouts() + 1
+        raise
 
 
 def _restorable_session(item):
@@ -5819,9 +5841,8 @@ def build_sidebar(active, language="ja"):
     sidebar += '<div id="side-sessions">'
     sessions, list_error = session_list()
     # 状態判定はログやtmuxを読むので、セッションごとに1回だけ行う。
-    status = {
-        name: state[:2] for name, state in sidebar_states(sessions, list_error).items()
-    }
+    states, _ = sidebar_states(sessions, list_error)
+    status = {name: state[:2] for name, state in states.items()}
     groups, later = sidebar_project_groups(sessions)
     for root, items in groups:
         name = os.path.basename(root) or root
@@ -7511,7 +7532,8 @@ SIDEBAR_JS = r"""
   const refreshSidebar = singleFlight(async () => {
     try {
       const {response, data} = await pollJson("/api/sidebar");
-      if (!response.ok || !sideSessions) return;
+      if (!response.ok) throw new Error(data.error);
+      if (!sideSessions) return;
       // サーバー再起動後は描画済みHTMLが古いので読み込み直す
       if (data.boot && data.boot !== bootId) {
         showNavLoading("再読み込み中...");
@@ -7553,7 +7575,10 @@ SIDEBAR_JS = r"""
       applyCollapsedProjects();
       if (focusedProject) nodes.find(node => node.dataset.project === focusedProject)
         ?.querySelector(".project-drag")?.focus({preventScroll: true});
-    } catch (error) { /* サイドバーは更新失敗しても本体に影響させない */ }
+    } catch (error) {
+      // サイドバーは更新失敗しても本体に影響させない
+      listNotice.hidden = false;
+    }
   });
   setInterval(refreshSidebar.poll, 5000);
   if (decisionQueue) refreshSidebar();
@@ -10955,7 +10980,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/sidebar":
             items = []
             entries, list_error = session_list()
-            states = sidebar_states(entries, list_error)
+            states, list_error = sidebar_states(entries, list_error)
             for entry in entries:
                 status_text, status_class, decision = states[entry["name"]]
                 items.append(
