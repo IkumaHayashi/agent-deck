@@ -1675,7 +1675,9 @@ class FrontendTemplateTest(unittest.TestCase):
                 for body in (b"small", b"larger-than-limit"):
                     with open(image, "wb") as output:
                         output.write(b"\x89PNG\r\n\x1a\n" + body + b"IEND")
-                    self.assertEqual(200, self.serve_local_image(image)[0])
+                    server.previewable_images([image])
+                    if body == b"small":
+                        self.assertEqual(200, self.serve_local_image(image)[0])
                 os.unlink(image)
                 self.assertEqual(404, self.serve_local_image(image)[0])
 
@@ -1757,6 +1759,8 @@ class FrontendTemplateTest(unittest.TestCase):
             "[図](https://example.com/demo/a.png)": [],
             "[図](https://example.com/b.png)と/demo/a.pngを比較": ["/demo/a.png"],
             "file:///demo/a.png //example.com/a.png": [],
+            "file:/demo/a.png //example.com/あ/demo/a.png": [],
+            "/demo//a.png": ["/demo//a.png"],
             "./demo/a.png ../a.png src/a.png $HOME/a.png": [],
             "/demo/a.png.bak /demo/a.pngx /demo/a.txt": [],
         }

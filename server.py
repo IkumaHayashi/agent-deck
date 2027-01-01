@@ -1270,8 +1270,15 @@ def complete_image(data):
     if data.startswith(b"RIFF"):
         return len(data) >= int.from_bytes(data[4:8], "little") + 8
     if data.startswith(b"GIF8"):
-        return data.endswith(b";")
+        return data.endswith(b"\x00;")
     return (b"IEND" if data.startswith(b"\x89PNG") else b"\xff\xd9") in data[-64:]
+
+
+def drop_kept_image(resolved):
+    """写せない大きさに差し替わった画像の、前の控えを消す。"""
+    dest = kept_image_path(resolved)
+    if dest and os.path.exists(dest):
+        os.unlink(dest)
 
 
 def keep_temp_image(resolved, data):
@@ -1285,9 +1292,7 @@ def keep_temp_image(resolved, data):
     partial = f"{dest}.{uuid.uuid4().hex}.part"
     try:
         if len(data) > MAX_KEPT_IMAGE_BYTES:
-            # 写せない大きさに差し替わったら、前の画像の控えを見せない
-            if os.path.exists(dest):
-                os.unlink(dest)
+            drop_kept_image(resolved)
             return
         if not complete_image(data):
             return
@@ -1329,6 +1334,8 @@ def previewable_images(paths):
         try:
             resolved, _ = find_local_image(path)
             large = os.path.getsize(resolved) > MAX_KEPT_IMAGE_BYTES
+            if large:
+                drop_kept_image(resolved)
         except (OSError, ValueError):
             continue
         found["large" if large else "images"].append(path)
@@ -8916,7 +8923,7 @@ TERMINAL_PAGE = r"""<!doctype html>
     const scan = part => {{
       const plain = part.replace(/\]\(https?:\/\/[^)\s]+\)/g, " ")
         // 空白か区切りの記号までは URL の続きとみなし、途中をローカルのパスと取り違えない
-        .replace(/:\/\/[^\s`<>"'「」『』（）【】、。，→]*/g, " ")
+        .replace(/(?:file:|:\/\/|(?:^|[\s("'])\/\/)[^\s`<>"'「」『』（）【】、。，→]*/g, " ")
         .replace(/\*\*([^*\n]+)\*\*/g, " $1 ");
       const pattern = /(^|[^A-Za-z0-9_.\/~\-%@#$&=+\\…}}>)\]*])(~?\/(?!\/)[^\s`"'<>|*?:,，、。：；「」『』（）【】→]{{0,1000}}?\.(?:png|jpe?g|gif|webp))(?![A-Za-z0-9_\/\-]|\.[A-Za-z0-9_])/gi;
       for (const match of plain.matchAll(pattern)) found.push(match[2]);
