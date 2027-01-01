@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import textwrap
 import unittest
@@ -1610,6 +1611,186 @@ class FrontendTemplateTest(unittest.TestCase):
             _, content_type = server.resolve_local_image(image.name)
 
         self.assertEqual("image/jpeg", content_type)
+
+    def test_resolve_local_image_expands_only_own_home(self):
+        with tempfile.TemporaryDirectory() as home:
+            image = os.path.join(home, "shot.png")
+            with open(image, "wb") as output:
+                output.write(b"\x89PNG\r\n\x1a\nimage-data")
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                path, _ = server.resolve_local_image("~/shot.png")
+                with self.assertRaisesRegex(ValueError, "画像パス"):
+                    server.resolve_local_image("~root/shot.png")
+
+        self.assertEqual(os.path.realpath(image), path)
+
+    def test_previewable_images_drops_missing_and_non_images(self):
+        with tempfile.TemporaryDirectory() as root:
+            image, fake = os.path.join(root, "a.png"), os.path.join(root, "b.png")
+            with open(image, "wb") as output:
+                output.write(b"\x89PNG\r\n\x1a\nimage-data")
+            with open(fake, "wb") as output:
+                output.write(b"not-an-image")
+            with mock.patch.object(server, "UPLOAD_DIR", os.path.join(root, "up")):
+                available = server.previewable_images(
+                    [image, image, fake, root + "/none.png", "a.png", "/\0.png"]
+                )
+
+        self.assertEqual({"images": [image], "large": []}, available)
+
+    def serve_local_image(self, path):
+        handler = server.Handler.__new__(server.Handler)
+        handler.headers, handler.wfile = {}, io.BytesIO()
+        statuses = []
+        handler.send_response = statuses.append
+        handler.send_header = lambda *_: None
+        handler.end_headers = lambda: None
+        handler._local_image(path)
+        return statuses[0], handler.wfile.getvalue()
+
+    def test_temp_image_stays_visible_after_source_is_deleted(self):
+        with tempfile.TemporaryDirectory() as root:
+            image, uploads = os.path.join(root, "a.png"), os.path.join(root, "up")
+            kept_dir = os.path.join(uploads, "inline-images")
+            with mock.patch.object(server, "UPLOAD_DIR", uploads):
+                # 大きさと更新日時が同じまま差し替えられても、最後に見た画像を残す
+                for body in (b"old-image", b"new-image"):
+                    data = b"\x89PNG\r\n\x1a\n" + body + b"IEND"
+                    with open(image, "wb") as output:
+                        output.write(data)
+                    os.utime(image, (1, 1))
+                    self.assertEqual((200, data), self.serve_local_image(image))
+                os.unlink(image)
+                self.assertEqual([image], server.previewable_images([image])["images"])
+                self.assertEqual((200, data), self.serve_local_image(image))
+                self.assertEqual(1, len(os.listdir(kept_dir)))
+
+    def test_old_copy_is_dropped_when_source_becomes_too_large(self):
+        with tempfile.TemporaryDirectory() as root:
+            image = os.path.join(root, "a.png")
+            with (
+                mock.patch.object(server, "UPLOAD_DIR", os.path.join(root, "up")),
+                mock.patch.object(server, "MAX_KEPT_IMAGE_BYTES", 20),
+            ):
+                for body in (b"small", b"larger-than-limit"):
+                    with open(image, "wb") as output:
+                        output.write(b"\x89PNG\r\n\x1a\n" + body + b"IEND")
+                    server.previewable_images([image])
+                    if body == b"small":
+                        self.assertEqual(200, self.serve_local_image(image)[0])
+                os.unlink(image)
+                self.assertEqual(404, self.serve_local_image(image)[0])
+
+    def test_checking_images_does_not_copy_them(self):
+        with tempfile.TemporaryDirectory() as root:
+            image, uploads = os.path.join(root, "a.png"), os.path.join(root, "up")
+            with open(image, "wb") as output:
+                output.write(b"\x89PNG\r\n\x1a\nimage-data-IEND")
+            with mock.patch.object(server, "UPLOAD_DIR", uploads):
+                self.assertEqual([image], server.previewable_images([image])["images"])
+
+            self.assertFalse(os.path.exists(uploads))
+
+    def test_only_temp_images_are_kept(self):
+        with tempfile.TemporaryDirectory() as root:
+            image, uploads = os.path.join(root, "a.png"), os.path.join(root, "up")
+            with open(image, "wb") as output:
+                output.write(b"\x89PNG\r\n\x1a\nimage-data-IEND")
+            with (
+                mock.patch.object(server, "UPLOAD_DIR", uploads),
+                mock.patch.object(server, "TEMP_IMAGE_ROOTS", ("/nowhere",)),
+            ):
+                self.assertEqual(200, self.serve_local_image(image)[0])
+                os.unlink(image)
+                self.assertEqual(404, self.serve_local_image(image)[0])
+
+            self.assertFalse(os.path.exists(uploads))
+
+    def test_half_written_image_does_not_replace_the_copy(self):
+        with tempfile.TemporaryDirectory() as root:
+            image = os.path.join(root, "a.png")
+            whole = b"\x89PNG\r\n\x1a\nimage-data-IEND"
+            with mock.patch.object(server, "UPLOAD_DIR", os.path.join(root, "up")):
+                for data in (whole, whole[:12]):
+                    with open(image, "wb") as output:
+                        output.write(data)
+                    self.serve_local_image(image)
+                os.unlink(image)
+                self.assertEqual((200, whole), self.serve_local_image(image))
+
+    def test_large_images_are_not_shown_automatically(self):
+        with tempfile.TemporaryDirectory() as root:
+            image = os.path.join(root, "a.png")
+            with open(image, "wb") as output:
+                output.write(b"\x89PNG\r\n\x1a\nimage-data")
+            with mock.patch.object(server, "MAX_KEPT_IMAGE_BYTES", 10):
+                self.assertEqual(
+                    {"images": [], "large": [image]}, server.previewable_images([image])
+                )
+
+    def test_complete_image_accepts_every_supported_type(self):
+        for kind in ("PNG", "JPEG", "GIF", "WEBP"):
+            output = io.BytesIO()
+            Image.new("RGB", (8, 8), "red").save(output, kind)
+            data = output.getvalue()
+            self.assertTrue(server.complete_image(data), kind)
+            self.assertFalse(server.complete_image(data[: len(data) // 2]), kind)
+
+    @unittest.skipUnless(shutil.which("node"), "node が必要")
+    def test_image_paths_are_collected_from_prose(self):
+        page = server.TERMINAL_PAGE
+        start = page.index("  function collectImagePaths(text)")
+        end = page.index("  // 文中のパスから作ったカードは", start)
+        source = page[start:end].replace("{{", "{").replace("}}", "}")
+        cases = {
+            "`/demo/a.png`": ["/demo/a.png"],
+            "スマホ幅：`/demo/a.png`": ["/demo/a.png"],
+            "画像：/demo/a.JPG です": ["/demo/a.JPG"],
+            "画像は/demo/図.webpを見て": ["/demo/図.webp"],
+            "(~/demo/a.gif)、/demo/b.jpeg。": ["~/demo/a.gif", "/demo/b.jpeg"],
+            "**/demo/a.png**": ["/demo/a.png"],
+            "`/demo/画面 (1).png`": ["/demo/画面 (1).png"],
+            "`open /demo/a.png`": ["/demo/a.png"],
+            "`/demo/a.png /demo/b.png`": ["/demo/a.png", "/demo/b.png"],
+            "https://example.com/demo/a.png": [],
+            "https://example.com/b.png→/demo/a.png": ["/demo/a.png"],
+            "https://example.com/dir名/demo/a.png": [],
+            "https://example.com/あ/demo/a.png": [],
+            "[図](https://example.com/demo/a.png)": [],
+            "[図](https://example.com/b.png)と/demo/a.pngを比較": ["/demo/a.png"],
+            "file:///demo/a.png //example.com/a.png": [],
+            "file:/demo/a.png //example.com/あ/demo/a.png": [],
+            "/demo//a.png": ["/demo//a.png"],
+            "./demo/a.png ../a.png src/a.png $HOME/a.png": [],
+            "/demo/a.png.bak /demo/a.pngx /demo/a.txt": [],
+        }
+        script = (
+            source
+            + "const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+            + "console.log(JSON.stringify(cases.map(collectImagePaths)));"
+        )
+        result = subprocess.run(
+            ["node", "-e", script],
+            input=json.dumps(list(cases)),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        self.assertEqual(
+            cases, dict(zip(cases, json.loads(result.stdout), strict=True))
+        )
+
+    def test_inline_images_skip_tool_auth_and_code_blocks(self):
+        page = server.TERMINAL_PAGE
+
+        # 画像を拾うのは発言の本文だけ。認証案内などは images を渡さず描画する
+        self.assertEqual(3, page.count("renderMessageBody("))
+        self.assertIn("renderMarkdown(bubble, auth)", page)
+        code_block = page[page.index("const appendCodeBlock = ") :]
+        self.assertNotIn(
+            "noteImages", code_block[: code_block.index("const tableCells")]
+        )
 
     def test_uploaded_image_uses_signature_when_content_type_is_missing(self):
         image = b"\xff\xd8\xffjpeg-data"

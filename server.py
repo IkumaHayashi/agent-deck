@@ -27,6 +27,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -1217,9 +1218,16 @@ LOCAL_IMAGE_TYPES = {
     ".webp": ("image/webp", (b"RIFF",)),
 }
 
+# 再起動や定期的な掃除で中身が消える場所。ここの画像だけ uploads に控えを残す
+TEMP_IMAGE_ROOTS = ("/tmp", "/var/folders", "/var/tmp", tempfile.gettempdir())
+MAX_KEPT_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_PREVIEW_PATHS = 100
+
 
 def resolve_local_image(path):
     """会話内で参照されたローカル画像の実体と Content-Type を返す。"""
+    if isinstance(path, str) and path.startswith("~/"):
+        path = os.path.expanduser(path)
     if not isinstance(path, str) or not os.path.isabs(path):
         raise ValueError("画像パスが不正です")
     resolved = os.path.realpath(path)
@@ -1241,6 +1249,97 @@ def resolve_local_image(path):
     if not content_type:
         raise ValueError("画像データが不正です")
     return resolved, content_type
+
+
+def kept_image_path(resolved):
+    """一時フォルダの画像の控えを置くパス。対象外の場所なら空文字を返す。"""
+    if resolved.startswith(os.path.realpath(UPLOAD_DIR) + os.sep):
+        return ""
+    if not any(
+        resolved.startswith(os.path.realpath(root) + os.sep)
+        for root in TEMP_IMAGE_ROOTS
+    ):
+        return ""
+    digest = hashlib.sha256(resolved.encode("utf-8", "surrogatepass")).hexdigest()
+    extension = os.path.splitext(resolved)[1].lower()
+    return os.path.join(UPLOAD_DIR, "inline-images", digest[:32] + extension)
+
+
+def complete_image(data):
+    """書き込みの途中で切れていない画像かを、終わりの目印で確かめる。"""
+    if data.startswith(b"RIFF"):
+        return len(data) >= int.from_bytes(data[4:8], "little") + 8
+    if data.startswith(b"GIF8"):
+        return data.endswith(b"\x00;")
+    return (b"IEND" if data.startswith(b"\x89PNG") else b"\xff\xd9") in data[-64:]
+
+
+def drop_kept_image(resolved):
+    """写せない大きさに差し替わった画像の、前の控えを消す。"""
+    dest = kept_image_path(resolved)
+    if dest and os.path.exists(dest):
+        os.unlink(dest)
+
+
+def keep_temp_image(resolved, data):
+    """表示した画像が、あとで消える一時フォルダのものなら uploads へ写す。
+
+    同じパスは1つの控えを上書きし、90日たったものは cleanup_uploads が消す。
+    """
+    dest = kept_image_path(resolved)
+    if not dest:
+        return
+    partial = f"{dest}.{uuid.uuid4().hex}.part"
+    try:
+        if len(data) > MAX_KEPT_IMAGE_BYTES:
+            drop_kept_image(resolved)
+            return
+        if not complete_image(data):
+            return
+        if os.path.exists(dest):
+            with open(dest, "rb") as kept:
+                if kept.read() == data:
+                    return
+        os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+        with open(partial, "xb") as output:
+            output.write(data)
+        os.chmod(partial, 0o600)
+        os.replace(partial, dest)
+    except OSError:
+        # 控えが作れなくても、元の画像は表示できる
+        try:
+            os.unlink(partial)
+        except OSError:
+            pass
+
+
+def find_local_image(path):
+    """元の画像を返す。一時フォルダから消えていれば、写しておいた控えを返す。"""
+    try:
+        return resolve_local_image(path)
+    except FileNotFoundError:
+        kept = kept_image_path(os.path.realpath(os.path.expanduser(path)))
+        if not kept:
+            raise
+        return resolve_local_image(kept)
+
+
+def previewable_images(paths):
+    """会話に書かれたパスのうち、画像として表示できるものだけを返す。
+
+    large は、スマホなどへ勝手に送らず、押されてから読み込む大きな画像。
+    """
+    found = {"images": [], "large": []}
+    for path in dict.fromkeys(paths[:MAX_PREVIEW_PATHS]):
+        try:
+            resolved, _ = find_local_image(path)
+            large = os.path.getsize(resolved) > MAX_KEPT_IMAGE_BYTES
+            if large:
+                drop_kept_image(resolved)
+        except (OSError, ValueError):
+            continue
+        found["large" if large else "images"].append(path)
+    return found
 
 
 def sent_files_text(payload):
@@ -7472,6 +7571,11 @@ TERMINAL_PAGE = r"""<!doctype html>
     border: 1px solid #30363d; border-radius: 10px; overflow: hidden; background: #161b22; }}
   .bubble img.thumb {{ display: block; max-width: min(360px, 100%); max-height: 280px;
     margin: 0; border: 0; cursor: zoom-in; }}
+  .bubble .inline-images {{ display: flow-root; }}
+  .bubble .inline-images:empty {{ display: block; height: 0; }}
+  .bubble .inline-images-more {{ display: block; margin: 8px 0; padding: 6px 11px;
+    border: 1px solid #30363d; border-radius: 9px; background: #21262d; color: #e6edf3;
+    font: inherit; font-size: .82rem; cursor: pointer; }}
   .bubble .image-caption {{ max-width: min(520px, 100%); padding: 8px 10px;
     border-top: 1px solid #30363d; font-size: .76rem; line-height: 1.4; }}
   .bubble .image-context {{ display: block; margin-bottom: 5px; color: #c9d1d9;
@@ -8596,7 +8700,7 @@ TERMINAL_PAGE = r"""<!doctype html>
   let lastMessages = "";
   let followOutput = true;
   let followChat = true;
-  let lastChatScrollTop = chat.scrollTop;
+  let lastChatScrollTop = chat.scrollTop, lastChatScrollAt = 0;
   let showingHistory = true;
   let statusMessageUntil = 0;
   let serverMessages = [];
@@ -8735,6 +8839,7 @@ TERMINAL_PAGE = r"""<!doctype html>
     followOutput = distanceFromBottom < 80;
   }});
   chat.addEventListener("scroll", () => {{
+    lastChatScrollAt = Date.now();
     const current = chat.scrollTop;
     const distanceFromBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight;
     // 少しでも上へ戻ったら即座に新着への追従を止める。最下部へ戻したときだけ再開する。
@@ -8785,10 +8890,10 @@ TERMINAL_PAGE = r"""<!doctype html>
     const normalized = (text || "").replace(/\s+/g, " ").trim();
     return normalized.length > 160 ? normalized.slice(0, 159).trimEnd() + "…" : normalized;
   }}
-  function appendImageCard(target, src, path, alt = "", context = "") {{
+  function appendImageCard(target, src, path, alt = "", context = "", loading = "lazy") {{
     const card = document.createElement("figure"); card.className = "image-card";
     const img = document.createElement("img");
-    img.className = "thumb"; img.alt = alt || imageName(path); img.loading = "lazy";
+    img.className = "thumb"; img.alt = alt || imageName(path); img.loading = loading;
     img.src = src; img.dataset.name = imageName(path); img.dataset.path = path;
     img.dataset.description = alt; img.dataset.context = context;
     img.addEventListener("click", event => {{ event.stopPropagation(); showLightbox(img); }});
@@ -8808,6 +8913,201 @@ TERMINAL_PAGE = r"""<!doctype html>
     const fullPath = document.createElement("code"); fullPath.className = "image-path";
     fullPath.textContent = path; makeCodeCopyable(fullPath, path);
     caption.append(name, fullPath); card.append(img, caption); target.append(card);
+    return img;
+  }}
+  function collectImagePaths(text) {{
+    // 文中とインラインコードから、画像の絶対パス（~/ 始まりも可）を書かれた順に拾う。
+    // Safari の古い版でも動くよう、後読み (?<!) は使わない。
+    const found = [];
+    if (!/\.(?:png|jpe?g|gif|webp)/i.test(text)) return found;
+    const scan = part => {{
+      const plain = part.replace(/\]\(https?:\/\/[^)\s]+\)/g, " ")
+        // 空白か区切りの記号までは URL の続きとみなし、途中をローカルのパスと取り違えない
+        .replace(/(?:file:|:\/\/|(?:^|[\s("'])\/\/)[^\s`<>"'「」『』（）【】、。，→]*/g, " ")
+        .replace(/\*\*([^*\n]+)\*\*/g, " $1 ");
+      const pattern = /(^|[^A-Za-z0-9_.\/~\-%@#$&=+\\…}}>)\]*])(~?\/(?!\/)[^\s`"'<>|*?:,，、。：；「」『』（）【】→]{{0,1000}}?\.(?:png|jpe?g|gif|webp))(?![A-Za-z0-9_\/\-]|\.[A-Za-z0-9_])/gi;
+      for (const match of plain.matchAll(pattern)) found.push(match[2]);
+    }};
+    const codePattern = /(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g;
+    let cursor = 0;
+    for (const match of text.matchAll(codePattern)) {{
+      scan(text.slice(cursor, match.index));
+      const value = match[2].trim();
+      // コード全体が1つのパスなら、空白や全角括弧を含む名前もそのまま扱う
+      if (/^~?\/(?!\/).*\.(?:png|jpe?g|gif|webp)$/i.test(value) && !/\s~?\//.test(value)
+          && !/\.(?:png|jpe?g|gif|webp)[\s,、:]/i.test(value)) found.push(value);
+      else scan(value);
+      cursor = match.index + match[0].length;
+    }}
+    scan(text.slice(cursor));
+    return found;
+  }}
+  // 文中のパスから作ったカードは、会話を描き直しても同じ DOM を使い回す。
+  // 画像を読み直さず、高さも変わらないのでスクロール位置がずれない。
+  const INLINE_IMAGE_LIMIT = 4, INLINE_IMAGE_RETRY_MS = 30000, INLINE_IMAGE_CHECK_SIZE = 100;
+  let inlineImageGroups = new Map(), nextInlineImageGroups = new Map();
+  const inlineImageObserver = new IntersectionObserver(entries => {{
+    for (const entry of entries) entry.target.inlineImageVisible = entry.isIntersecting;
+    for (const group of new Set(entries.filter(entry => entry.isIntersecting)
+      .map(entry => entry.target.inlineImageGroup))) checkInlineImages(group);
+  }}, {{root: chat, rootMargin: "800px 0px"}});
+  let inlineImageChanges = [], inlineImageTimer = null;
+  function changeWhenStill(change) {{
+    // スクロール中に位置を直すと動きが途中で止まるので、止まってからまとめて反映する。
+    inlineImageChanges.push(change);
+    if (!inlineImageTimer) inlineImageTimer = setTimeout(applyInlineImageChanges, 30);
+  }}
+  function applyInlineImageChanges() {{
+    if (Date.now() - lastChatScrollAt < 150) {{
+      inlineImageTimer = setTimeout(applyInlineImageChanges, 80); return;
+    }}
+    inlineImageTimer = null;
+    const changes = inlineImageChanges; inlineImageChanges = [];
+    keepReadingPosition(() => changes.forEach(change => change()));
+  }}
+  function keepReadingPosition(change) {{
+    // 画像が入って伸びた分を、読んでいる行の上で起きたときだけ打ち消す。
+    // ブラウザ任せの補正と二重に効かないよう、その間だけ切っておく。
+    const top = chat.getBoundingClientRect().top;
+    // 項目の中に画像や入れ子があるときは、その手前の本文だけを測る。
+    const rectOf = item => {{
+      const block = Array.from(item.children).find(
+        child => child.matches(".inline-images, ul, ol, p, .code-block"));
+      if (!block) return item.getBoundingClientRect();
+      const range = document.createRange();
+      range.setStart(item, 0); range.setEndBefore(block);
+      return range.getBoundingClientRect();
+    }};
+    const anchor = followChat ? null : Array.from(
+      chat.querySelectorAll(".bubble > *, .bubble li, .bubble blockquote > *, .bubble .image-card")
+    ).find(item => {{
+      if (item.matches("ul, ol, .inline-images")) return false;
+      const rect = rectOf(item), folded = item.closest(".bubble.collapsed");
+      // 折りたたみで隠れた部分は、読んでいる行ではない
+      return rect.bottom > top + 1
+        && (!folded || folded.getBoundingClientRect().bottom > Math.max(top + 1, rect.top));
+    }});
+    const height = chat.scrollHeight, before = anchor ? rectOf(anchor).top : 0;
+    chat.style.overflowAnchor = "none";
+    change();
+    const moved = anchor ? rectOf(anchor).top - before : 0;
+    if (followChat && chat.scrollHeight !== height) chat.scrollTop = chat.scrollHeight;
+    else if (moved) chat.scrollTop += moved;
+    lastChatScrollTop = chat.scrollTop;
+    requestAnimationFrame(() => requestAnimationFrame(() => {{ chat.style.overflowAnchor = ""; }}));
+  }}
+  function showInlineImage(item) {{
+    item.state = "loading";
+    const holder = document.createElement("div");
+    const img = appendImageCard(holder, "/api/local-image?path=" + encodeURIComponent(item.path),
+      item.path, "", "", "eager");
+    img.dataset.context = item.context;
+    // 読み終えて大きさが決まってから入れる。読めない画像は枠ごと出さない。
+    img.addEventListener("load", () => {{
+      item.state = "shown";
+      changeWhenStill(() => {{
+        const card = holder.firstChild, later = item.group.items.slice(item.group.items.indexOf(item) + 1)
+          .find(other => other.slot === item.slot && other.card);
+        item.card = card;
+        item.slot.insertBefore(card, later ? later.card : item.slot.querySelector(".inline-images-more"));
+      }});
+    }}, {{once: true}});
+    // 書き込みの途中や通信の乱れかもしれないので、2回までは間を空けて読み直す
+    img.addEventListener("error", () => {{
+      item.failures = (item.failures || 0) + 1;
+      item.state = item.failures < 3 ? "missing" : "broken";
+      const next = item.state === "broken"
+        && item.group.items.find(other => other.state === "held" && !other.large);
+      if (next) {{
+        // 出せなかった分の枠は、残りの画像にゆずる
+        showInlineImage(next);
+        changeWhenStill(() => updateInlineImageButton(next.slot, next.group));
+      }}
+      scheduleInlineImageCheck(item.group);
+    }}, {{once: true}});
+  }}
+  function updateInlineImageButton(slot, group) {{
+    const held = group.items.filter(item => item.slot === slot && item.state === "held");
+    const current = slot.querySelector(".inline-images-more");
+    if (!held.length) {{ if (current) current.remove(); return; }}
+    const button = current || document.createElement("button");
+    button.type = "button"; button.className = "inline-images-more";
+    button.textContent = "🖼 残りの画像を表示 (" + held.length + ")";
+    button.onclick = event => {{
+      event.stopPropagation();
+      button.remove(); held.forEach(showInlineImage);
+    }};
+    if (!current) slot.append(button);
+  }}
+  function scheduleInlineImageCheck(group) {{
+    // これから作られる画像もあるので、見えている間は間を空けて確かめ直す
+    clearTimeout(group.timer);
+    if (group.items.some(item => item.state === "missing")) group.timer = setTimeout(() => {{
+      if (group.slots.some(slot => slot.isConnected && slot.inlineImageVisible)) checkInlineImages(group);
+    }}, INLINE_IMAGE_RETRY_MS + 100);
+  }}
+  async function checkInlineImages(group) {{
+    const waiting = group.items.filter(item => item.state === "missing");
+    if (!waiting.length || group.checking || Date.now() - group.checked < INLINE_IMAGE_RETRY_MS) return;
+    group.checking = true; group.checked = Date.now();
+    try {{
+      const available = new Set(), large = new Set();
+      for (let start = 0; start < waiting.length; start += INLINE_IMAGE_CHECK_SIZE) {{
+        const part = waiting.slice(start, start + INLINE_IMAGE_CHECK_SIZE);
+        const data = await post("/api/local-images", part.map(item => ["path", item.path]));
+        data.images.forEach(path => available.add(path));
+        data.large.forEach(path => large.add(path));
+      }}
+      let room = INLINE_IMAGE_LIMIT - group.items.filter(
+        item => item.state === "shown" || item.state === "loading").length;
+      for (const item of waiting) {{
+        item.large = large.has(item.path);
+        if (item.large) item.state = "held";
+        if (!available.has(item.path)) continue;
+        if (room-- > 0) showInlineImage(item); else item.state = "held";
+      }}
+      changeWhenStill(() => {{
+        for (const slot of group.slots) updateInlineImageButton(slot, group);
+      }});
+    }} catch (error) {{ /* 確かめられないときは文字だけの表示のままにする */ }}
+    group.checking = false; scheduleInlineImageCheck(group);
+  }}
+  function attachInlineImages(text, images) {{
+    // 専用行のカードと同じパスや、2回目以降の同じパスは出さない。
+    const seen = new Set(images.explicit), places = [];
+    for (const place of images.places) {{
+      const paths = place.paths.filter(path => !seen.has(path) && seen.add(path));
+      if (paths.length) places.push({{...place, paths}});
+    }}
+    if (!places.length) return;
+    let key = text;
+    while (nextInlineImageGroups.has(key)) key += "\0";
+    let group = inlineImageGroups.get(key);
+    if (!group) {{
+      group = {{items: [], slots: [], checked: 0, checking: false}};
+      for (const place of places) {{
+        const slot = document.createElement("div"); slot.className = "inline-images";
+        slot.inlineImageGroup = group; group.slots.push(slot);
+        const context = imageContext(place.text);
+        for (const path of place.paths) group.items.push({{
+          path, slot, group, context, state: "missing", card: null
+        }});
+      }}
+    }}
+    nextInlineImageGroups.set(key, group);
+    places.forEach((place, index) => {{
+      place.marker.replaceWith(group.slots[index]);
+      // 付け直すと、見えている場所ならもう一度呼ばれる（無かった画像の確かめ直し）
+      inlineImageObserver.unobserve(group.slots[index]);
+      inlineImageObserver.observe(group.slots[index]);
+    }});
+  }}
+  function finishInlineImages() {{
+    // 表示から外れた発言のカードは手放す
+    for (const [key, group] of inlineImageGroups) {{
+      if (nextInlineImageGroups.get(key) !== group) group.slots.forEach(slot => inlineImageObserver.unobserve(slot));
+    }}
+    inlineImageGroups = nextInlineImageGroups; nextInlineImageGroups = new Map();
   }}
   async function copyText(text) {{
     // navigator.clipboard は https か localhost でしか使えない。http 配信のときと
@@ -8871,7 +9171,14 @@ TERMINAL_PAGE = r"""<!doctype html>
     }}
     wrap.append(pre); return wrap;
   }}
-  function renderMarkdown(target, text) {{
+  function renderMarkdown(target, text, images = null) {{
+    // images を渡すと、文中に書かれた画像パスの位置を記録する。
+    const noteImages = (parent, content) => {{
+      const paths = images ? collectImagePaths(content) : [];
+      if (!paths.length) return;
+      const marker = document.createElement("span"); parent.append(marker);
+      images.places.push({{marker, paths, text: content}});
+    }};
     const lines = text.replace(/\r\n/g, "\n").split("\n");
     let paragraph = [], listStack = [], codeLines = [], inCode = false, codeLanguage = "", codeIndent = 0, codeFence = "```",
       codeTarget = target, lastProse = "";
@@ -8879,7 +9186,7 @@ TERMINAL_PAGE = r"""<!doctype html>
       if (!paragraph.length) return;
       const content = paragraph.join("\n"); lastProse = content;
       const p = document.createElement("p"); appendInlineMarkdown(p, content);
-      target.append(p); paragraph = [];
+      target.append(p); noteImages(target, content); paragraph = [];
     }};
     const currentImageContext = () => imageContext(
       paragraph.length ? paragraph.join("\n") : lastProse
@@ -8904,6 +9211,7 @@ TERMINAL_PAGE = r"""<!doctype html>
       }}
       const li = document.createElement("li");
       appendInlineMarkdown(li, content); level.list.append(li); level.lastItem = li;
+      noteImages(li, content);
       return li;
     }};
     const appendCodeBlock = () => {{
@@ -8959,7 +9267,7 @@ TERMINAL_PAGE = r"""<!doctype html>
         }}
         lineIndex--;
         const quote = document.createElement("blockquote");
-        renderMarkdown(quote, quoted.join("\n")); target.append(quote); continue;
+        renderMarkdown(quote, quoted.join("\n"), images); target.append(quote); continue;
       }}
       // Markdown のローカル画像参照を Agent Deck が直接配信して表示する。
       // パスに空白や括弧がある場合の `![説明](</path/to/image.png>)` にも対応。
@@ -8969,6 +9277,7 @@ TERMINAL_PAGE = r"""<!doctype html>
       if (markdownImagePath && markdownImagePath.startsWith("/")) {{
         const context = currentImageContext();
         flushParagraph(); flushList();
+        if (images) images.explicit.add(markdownImagePath);
         appendImageCard(
           target,
           "/api/local-image?path=" + encodeURIComponent(markdownImagePath),
@@ -8987,6 +9296,7 @@ TERMINAL_PAGE = r"""<!doctype html>
         const context = currentImageContext();
         flushParagraph(); flushList();
         const imagePath = imageLine[1];
+        if (images) images.explicit.add(imagePath);
         const rel = imagePath.split("/uploads/")[1];
         appendImageCard(
           target,
@@ -9041,7 +9351,7 @@ TERMINAL_PAGE = r"""<!doctype html>
           const th = document.createElement("th"); appendInlineMarkdown(th, cell); headerRow.append(th);
         }}
         thead.append(headerRow); table.append(thead);
-        const tbody = document.createElement("tbody"); lineIndex += 2;
+        const tbody = document.createElement("tbody"), tableStart = lineIndex; lineIndex += 2;
         while (lineIndex < lines.length && lines[lineIndex].includes("|") && lines[lineIndex].trim()) {{
           const row = document.createElement("tr");
           for (const cell of tableCells(lines[lineIndex])) {{
@@ -9049,21 +9359,25 @@ TERMINAL_PAGE = r"""<!doctype html>
           }}
           tbody.append(row); lineIndex++;
         }}
-        lineIndex--; table.append(tbody); tableWrap.append(table); target.append(tableWrap); continue;
+        lineIndex--; table.append(tbody); tableWrap.append(table); target.append(tableWrap);
+        noteImages(target, lines.slice(tableStart, lineIndex + 1).map(
+          row => tableCells(row).join(" ")).join("\n"));
+        continue;
       }}
       const heading = line.match(/^(#{{1,3}})\s+(.+)$/);
       const bullet = line.match(/^(\s*)[-*]\s+(.+)$/);
       const numbered = line.match(/^(\s*)\d+\.\s+(.+)$/);
       if (heading) {{
         flushParagraph(); flushList(); const h = document.createElement("h" + heading[1].length);
-        appendInlineMarkdown(h, heading[2]); target.append(h);
+        appendInlineMarkdown(h, heading[2]); target.append(h); noteImages(target, heading[2]);
       }} else if (bullet || numbered) {{
         flushParagraph(); const match = bullet || numbered;
         const indent = match[1].replace(/\t/g, "    ").length;
         appendListItem(indent, bullet ? "UL" : "OL", match[2], numbered ? Number(line.match(/^\s*(\d+)\./)[1]) : 1);
       }} else if (/^\s*>\s?/.test(line)) {{
         flushParagraph(); flushList(); const quote = document.createElement("blockquote");
-        appendInlineMarkdown(quote, line.replace(/^\s*>\s?/, "")); target.append(quote);
+        const quoted = line.replace(/^\s*>\s?/, "");
+        appendInlineMarkdown(quote, quoted); noteImages(quote, quoted); target.append(quote);
       }} else if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) {{
         flushParagraph(); flushList(); target.append(document.createElement("hr"));
       }} else if (!line.trim()) {{
@@ -9074,6 +9388,10 @@ TERMINAL_PAGE = r"""<!doctype html>
     }}
     if (inCode) appendCodeBlock();
     flushParagraph(); flushList();
+  }}
+  function renderMessageBody(target, text) {{
+    const images = {{places: [], explicit: new Set()}};
+    renderMarkdown(target, text, images); attachInlineImages(text, images);
   }}
   function userCount(messages) {{ return messages.filter(item => item.role === "user").length; }}
   function pendingText(text) {{
@@ -9230,7 +9548,7 @@ TERMINAL_PAGE = r"""<!doctype html>
         first.textContent = item.text.split("\n").find(line => line.trim()) || "";
         summary.append(label, first);
         const body = document.createElement("div"); body.className = "bubble";
-        renderMarkdown(body, item.text);
+        renderMessageBody(body, item.text);
         // 新着で再描画しても、開いたものは開いたままにする（長文の展開と同じ扱い）
         const openKey = "auto|" + item.text.length + "|" + item.text.slice(0, 80);
         details.open = expandedBubbles.has(openKey);
@@ -9241,7 +9559,7 @@ TERMINAL_PAGE = r"""<!doctype html>
         continue;
       }}
       const bubble = document.createElement("div"); bubble.className = "bubble";
-      renderMarkdown(bubble, item.text);
+      renderMessageBody(bubble, item.text);
       if (item.role === "user" && !document.body.classList.contains("readonly")) {{
         // Esc で止めたあとの編集用に、タップで文面を入力欄へ戻せるようにする
         bubble.title = "タップで入力欄にコピーして編集";
@@ -9266,9 +9584,15 @@ TERMINAL_PAGE = r"""<!doctype html>
         collapsible.push({{row, bubble, key}});
       }}
     }}
+    finishInlineImages();
     // スキル展開や長い貼り付けで縦に伸びすぎないよう、高さ超過分だけ畳む
     //（先に全件測ってから畳み、reflow が往復しないようにする）
-    const heights = collapsible.map(entry => entry.bubble.scrollHeight);
+    const heights = collapsible.map(entry => {{
+      // あとから入る文中の画像は数えない。画像が出た発言が次の新着で急に畳まれるため。
+      let height = entry.bubble.scrollHeight;
+      for (const slot of entry.bubble.querySelectorAll(".inline-images")) height -= slot.offsetHeight;
+      return height;
+    }});
     collapsible.forEach((entry, i) => {{
       if (heights[i] <= 520) return;
       const toggle = document.createElement("button");
@@ -10732,6 +11056,8 @@ class Handler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(body.decode("utf-8"))
         except UnicodeDecodeError:
             return self._json({"error": "送信データを読み取れませんでした"}, 400)
+        if self.path == "/api/local-images":
+            return self._json(previewable_images(qs.get("path", [])))
         viewed_match = re.fullmatch(
             r"/api/sessions/(agent-[A-Za-z0-9_.-]+)/viewed", self.path
         )
@@ -11205,13 +11531,14 @@ class Handler(BaseHTTPRequestHandler):
     def _local_image(self, path):
         """会話内の Markdown で参照されたローカル画像をインライン配信する。"""
         try:
-            resolved, content_type = resolve_local_image(path)
+            resolved, content_type = find_local_image(path)
             with open(resolved, "rb") as source:
                 data = source.read()
         except (FileNotFoundError, OSError):
             return self._json({"error": "画像が見つかりません"}, 404)
         except ValueError as exc:
             return self._json({"error": str(exc)}, 400)
+        keep_temp_image(resolved, data)
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("X-Content-Type-Options", "nosniff")
