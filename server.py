@@ -1253,6 +1253,8 @@ def resolve_local_image(path):
 
 def kept_image_path(resolved):
     """一時フォルダの画像の控えを置くパス。対象外の場所なら空文字を返す。"""
+    if resolved.startswith(os.path.realpath(UPLOAD_DIR) + os.sep):
+        return ""
     if not any(
         resolved.startswith(os.path.realpath(root) + os.sep)
         for root in TEMP_IMAGE_ROOTS
@@ -1263,25 +1265,23 @@ def kept_image_path(resolved):
     return os.path.join(UPLOAD_DIR, "inline-images", digest[:32] + extension)
 
 
-def keep_temp_image(resolved):
-    """あとで消える一時フォルダの画像を uploads へ写す。
+def keep_temp_image(resolved, data):
+    """表示した画像が、あとで消える一時フォルダのものなら uploads へ写す。
 
     同じパスは1つの控えを上書きし、90日たったものは cleanup_uploads が消す。
     """
     dest = kept_image_path(resolved)
-    if not dest:
+    if not dest or len(data) > MAX_KEPT_IMAGE_BYTES:
         return
     partial = f"{dest}.{uuid.uuid4().hex}.part"
     try:
-        source = os.stat(resolved)
-        if source.st_size > MAX_KEPT_IMAGE_BYTES:
-            return
         if os.path.exists(dest):
-            kept = os.stat(dest)
-            if kept.st_size == source.st_size and kept.st_mtime >= source.st_mtime:
-                return
+            with open(dest, "rb") as kept:
+                if kept.read() == data:
+                    return
         os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
-        shutil.copyfile(resolved, partial)
+        with open(partial, "xb") as output:
+            output.write(data)
         os.chmod(partial, 0o600)
         os.replace(partial, dest)
     except OSError:
@@ -1308,10 +1308,9 @@ def previewable_images(paths):
     available = []
     for path in dict.fromkeys(paths[:MAX_PREVIEW_PATHS]):
         try:
-            resolved, _ = find_local_image(path)
+            find_local_image(path)
         except (OSError, ValueError):
             continue
-        keep_temp_image(resolved)
         available.append(path)
     return available
 
@@ -8893,8 +8892,10 @@ TERMINAL_PAGE = r"""<!doctype html>
     // 文中とインラインコードから、画像の絶対パス（~/ 始まりも可）を書かれた順に拾う。
     // Safari の古い版でも動くよう、後読み (?<!) は使わない。
     const found = [];
+    if (!/\.(?:png|jpe?g|gif|webp)/i.test(text)) return found;
     const scan = part => {{
-      const plain = part.replace(/[a-z][a-z0-9+.\-]*:\/\/[^\s`<>"'「」『』（）【】、。，]*/gi, " ")
+      const plain = part.replace(/\]\(https?:\/\/[^)\s]+\)/g, " ")
+        .replace(/:\/\/[^\s`<>"'「」『』（）【】、。，]*/g, " ")
         .replace(/\*\*([^*\n]+)\*\*/g, " $1 ");
       const pattern = /(^|[^A-Za-z0-9_.\/~\-%@#$&=+\\…}}>)\]*])(~?\/(?!\/)[^\s`"'<>|*?:,，、。：；「」『』（）【】→]{{0,1000}}?\.(?:png|jpe?g|gif|webp))(?![A-Za-z0-9_\/\-]|\.[A-Za-z0-9_])/gi;
       for (const match of plain.matchAll(pattern)) found.push(match[2]);
@@ -8915,9 +8916,10 @@ TERMINAL_PAGE = r"""<!doctype html>
   }}
   // 文中のパスから作ったカードは、会話を描き直しても同じ DOM を使い回す。
   // 画像を読み直さず、高さも変わらないのでスクロール位置がずれない。
-  const INLINE_IMAGE_LIMIT = 4, INLINE_IMAGE_RETRY_MS = 60000;
+  const INLINE_IMAGE_LIMIT = 4, INLINE_IMAGE_RETRY_MS = 30000, INLINE_IMAGE_CHECK_SIZE = 100;
   let inlineImageGroups = new Map(), nextInlineImageGroups = new Map();
   const inlineImageObserver = new IntersectionObserver(entries => {{
+    for (const entry of entries) entry.target.inlineImageVisible = entry.isIntersecting;
     for (const group of new Set(entries.filter(entry => entry.isIntersecting)
       .map(entry => entry.target.inlineImageGroup))) checkInlineImages(group);
   }}, {{root: chat, rootMargin: "800px 0px"}});
@@ -8939,14 +8941,22 @@ TERMINAL_PAGE = r"""<!doctype html>
     // 画像が入って伸びた分を、読んでいる行の上で起きたときだけ打ち消す。
     // ブラウザ任せの補正と二重に効かないよう、その間だけ切っておく。
     const top = chat.getBoundingClientRect().top;
+    // 項目の中に画像や入れ子があるときは、その手前の本文だけを測る。
+    const rectOf = item => {{
+      const block = Array.from(item.children).find(
+        child => child.matches(".inline-images, ul, ol, p, .code-block"));
+      if (!block) return item.getBoundingClientRect();
+      const range = document.createRange();
+      range.setStart(item, 0); range.setEndBefore(block);
+      return range.getBoundingClientRect();
+    }};
     const anchor = followChat ? null : Array.from(
-      chat.querySelectorAll(".bubble > *, .bubble li, .message")
-    ).find(item => !item.querySelector("li, .inline-images")
-      && !item.matches(".inline-images") && item.getBoundingClientRect().bottom > top + 1);
-    const height = chat.scrollHeight, before = anchor ? anchor.getBoundingClientRect().top : 0;
+      chat.querySelectorAll(".bubble > *, .bubble li, .bubble blockquote > *")
+    ).find(item => !item.matches("ul, ol, .inline-images") && rectOf(item).bottom > top + 1);
+    const height = chat.scrollHeight, before = anchor ? rectOf(anchor).top : 0;
     chat.style.overflowAnchor = "none";
     change();
-    const moved = anchor ? anchor.getBoundingClientRect().top - before : 0;
+    const moved = anchor ? rectOf(anchor).top - before : 0;
     if (followChat && chat.scrollHeight !== height) chat.scrollTop = chat.scrollHeight;
     else if (moved) chat.scrollTop += moved;
     lastChatScrollTop = chat.scrollTop;
@@ -8968,7 +8978,7 @@ TERMINAL_PAGE = r"""<!doctype html>
         item.slot.insertBefore(card, later ? later.card : item.slot.querySelector(".inline-images-more"));
       }});
     }}, {{once: true}});
-    img.addEventListener("error", () => {{ item.state = "missing"; }}, {{once: true}});
+    img.addEventListener("error", () => {{ item.state = "broken"; }}, {{once: true}});
   }}
   function updateInlineImageButton(slot, group) {{
     const held = group.items.filter(item => item.slot === slot && item.state === "held");
@@ -8988,8 +8998,12 @@ TERMINAL_PAGE = r"""<!doctype html>
     if (!waiting.length || group.checking || Date.now() - group.checked < INLINE_IMAGE_RETRY_MS) return;
     group.checking = true; group.checked = Date.now();
     try {{
-      const data = await post("/api/local-images", waiting.map(item => ["path", item.path]));
-      const available = new Set(data.images);
+      const available = new Set();
+      for (let start = 0; start < waiting.length; start += INLINE_IMAGE_CHECK_SIZE) {{
+        const part = waiting.slice(start, start + INLINE_IMAGE_CHECK_SIZE);
+        const data = await post("/api/local-images", part.map(item => ["path", item.path]));
+        data.images.forEach(path => available.add(path));
+      }}
       let room = INLINE_IMAGE_LIMIT - group.items.filter(
         item => item.state === "shown" || item.state === "loading").length;
       for (const item of waiting) {{
@@ -9001,6 +9015,11 @@ TERMINAL_PAGE = r"""<!doctype html>
       }});
     }} catch (error) {{ /* 確かめられないときは文字だけの表示のままにする */ }}
     group.checking = false;
+    // これから作られる画像もあるので、見えている間は間を空けて確かめ直す
+    clearTimeout(group.timer);
+    if (group.items.some(item => item.state === "missing")) group.timer = setTimeout(() => {{
+      if (group.slots.some(slot => slot.isConnected && slot.inlineImageVisible)) checkInlineImages(group);
+    }}, INLINE_IMAGE_RETRY_MS + 100);
   }}
   function attachInlineImages(text, images) {{
     // 専用行のカードと同じパスや、2回目以降の同じパスは出さない。
@@ -11467,6 +11486,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "画像が見つかりません"}, 404)
         except ValueError as exc:
             return self._json({"error": str(exc)}, 400)
+        keep_temp_image(resolved, data)
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("X-Content-Type-Options", "nosniff")

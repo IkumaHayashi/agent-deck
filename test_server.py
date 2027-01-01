@@ -1638,37 +1638,42 @@ class FrontendTemplateTest(unittest.TestCase):
 
         self.assertEqual([image], available)
 
+    def serve_local_image(self, path):
+        handler = server.Handler.__new__(server.Handler)
+        handler.headers, handler.wfile = {}, io.BytesIO()
+        statuses = []
+        handler.send_response = statuses.append
+        handler.send_header = lambda *_: None
+        handler.end_headers = lambda: None
+        handler._local_image(path)
+        return statuses[0], handler.wfile.getvalue()
+
     def test_temp_image_stays_visible_after_source_is_deleted(self):
         with tempfile.TemporaryDirectory() as root:
             image, uploads = os.path.join(root, "a.png"), os.path.join(root, "up")
-            data = b"\x89PNG\r\n\x1a\nimage-data"
-            with open(image, "wb") as output:
-                output.write(data)
+            kept_dir = os.path.join(uploads, "inline-images")
             with mock.patch.object(server, "UPLOAD_DIR", uploads):
-                server.previewable_images([image])
-                server.previewable_images([image])
-                os.unlink(image)
-                path, content_type = server.find_local_image(image)
-                with open(path, "rb") as source:
-                    kept = source.read()
-                names = os.listdir(os.path.join(uploads, "inline-images"))
-
-        self.assertEqual(data, kept)
-        self.assertEqual("image/png", content_type)
-        self.assertEqual([os.path.basename(path)], names)
-
-    def test_kept_copy_follows_overwritten_source(self):
-        with tempfile.TemporaryDirectory() as root:
-            image = os.path.join(root, "a.png")
-            with mock.patch.object(server, "UPLOAD_DIR", os.path.join(root, "up")):
-                for body in (b"first", b"second-version"):
+                # 大きさと更新日時が同じまま差し替えられても、最後に見た画像を残す
+                for body in (b"old-image", b"new-image"):
+                    data = b"\x89PNG\r\n\x1a\n" + body
                     with open(image, "wb") as output:
-                        output.write(b"\x89PNG\r\n\x1a\n" + body)
-                    server.previewable_images([image])
+                        output.write(data)
+                    os.utime(image, (1, 1))
+                    self.assertEqual((200, data), self.serve_local_image(image))
                 os.unlink(image)
-                path, _ = server.find_local_image(image)
-                with open(path, "rb") as source:
-                    self.assertTrue(source.read().endswith(b"second-version"))
+                self.assertEqual([image], server.previewable_images([image]))
+                self.assertEqual((200, data), self.serve_local_image(image))
+                self.assertEqual(1, len(os.listdir(kept_dir)))
+
+    def test_checking_images_does_not_copy_them(self):
+        with tempfile.TemporaryDirectory() as root:
+            image, uploads = os.path.join(root, "a.png"), os.path.join(root, "up")
+            with open(image, "wb") as output:
+                output.write(b"\x89PNG\r\n\x1a\nimage-data")
+            with mock.patch.object(server, "UPLOAD_DIR", uploads):
+                self.assertEqual([image], server.previewable_images([image]))
+
+            self.assertFalse(os.path.exists(uploads))
 
     def test_only_temp_images_are_kept(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1679,10 +1684,9 @@ class FrontendTemplateTest(unittest.TestCase):
                 mock.patch.object(server, "UPLOAD_DIR", uploads),
                 mock.patch.object(server, "TEMP_IMAGE_ROOTS", ("/nowhere",)),
             ):
-                self.assertEqual([image], server.previewable_images([image]))
+                self.assertEqual(200, self.serve_local_image(image)[0])
                 os.unlink(image)
-                with self.assertRaises(FileNotFoundError):
-                    server.find_local_image(image)
+                self.assertEqual(404, self.serve_local_image(image)[0])
 
             self.assertFalse(os.path.exists(uploads))
 
@@ -1705,6 +1709,7 @@ class FrontendTemplateTest(unittest.TestCase):
             "https://example.com/demo/a.png": [],
             "https://example.com/あ/demo/a.png": [],
             "[図](https://example.com/demo/a.png)": [],
+            "[図](https://example.com/b.png)と/demo/a.pngを比較": ["/demo/a.png"],
             "file:///demo/a.png //example.com/a.png": [],
             "./demo/a.png ../a.png src/a.png $HOME/a.png": [],
             "/demo/a.png.bak /demo/a.pngx /demo/a.txt": [],
