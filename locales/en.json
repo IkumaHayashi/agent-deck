@@ -187,6 +187,7 @@
   "入力して送信": "Send answer",
   "選択して送信": "Send selection",
   "「\" + labels + \"」を選択しますか？": "Select “\" + labels + \"”?",
+  "サーバーの応答に時間がかかっています": "The server is taking a long time to respond",
   "会話履歴を取得できませんでした": "Could not load conversation history",
   "接続中": "Connected",
   "モデルを変更して再起動中...": "Restarting with the new model...",

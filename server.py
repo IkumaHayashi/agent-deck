@@ -489,10 +489,14 @@ SESSION_CACHE = {
     "items": [],
     "loading": False,
     "loaded": False,
+    # 直近の取得に失敗したときの説明。items には前回の一覧が残っている
+    "error": "",
     # invalidate のたびに進める。読み込み中に起動/終了が起きたことを検知する
     "generation": 0,
 }
 SESSION_CACHE_TTL = 5
+# これより長くかかった API の取得は標準エラーへ記録する
+SLOW_REQUEST_SECONDS = 10
 # セッション一覧での手動配置。既存の @launcher_pinned は top として読み替える。
 SESSION_POSITIONS = {"top", "normal", "later"}
 SESSION_POSITION_ORDER = {"top": 0, "normal": 1, "later": 2}
@@ -2478,11 +2482,11 @@ def sidebar_status(item):
     return "返事待ち", "wait"
 
 
-def session_transcript(path, tool, history=()):
+def session_transcript(messages, tool):
     labels = {"user": "あなた", "assistant": tool, "tool": "ツール"}
     return "\n\n".join(
         f"── {item.get('origin') or labels[item['role']]} ──\n{item['text']}"
-        for item in session_messages(path, tool, history=history)
+        for item in messages
     )
 
 
@@ -2495,29 +2499,48 @@ def session_summary(path, tool):
 
 
 def read_json_lines_reverse(path, max_lines=500, max_bytes=8 * 1024 * 1024):
+    """JSONL を末尾から1行ずつ返す。
+
+    呼び出し側が読むのをやめれば、それより前は読まない。会話ログは数百MBに
+    達するので、上限いっぱいまで先に読み込むとメモリと時間を使い切る。
+    """
+    for line in _lines_reverse(path, max_lines, max_bytes):
+        try:
+            yield json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+
+
+def _lines_reverse(path, max_lines, max_bytes):
     try:
         with open(path, "rb") as source:
-            source.seek(0, os.SEEK_END)
-            position = source.tell()
-            # チャンクを繋ぎ直すのは最後の1回だけにする。毎回連結すると
-            # 読む量が増えたときに O(n^2) になる。
-            chunks = []
-            newlines = 0
+            position = source.seek(0, os.SEEK_END)
+            # 先頭がまだ見つかっていない行の断片（後ろのものから順に積む）。
+            # 長い行でも、つなぐのは先頭が見つかったときの1回だけにする。
+            pending = []
+            lines = 0
             total = 0
-            while position > 0 and newlines <= max_lines and total < max_bytes:
+            while position > 0 and total < max_bytes:
                 size = min(65536, position)
                 position -= size
                 source.seek(position)
-                chunk = source.read(size)
-                chunks.append(chunk)
-                newlines += chunk.count(b"\n")
+                head, *complete = source.read(size).split(b"\n")
                 total += size
-            data = b"".join(reversed(chunks))
-        for line in reversed(data.splitlines()[-max_lines:]):
-            try:
-                yield json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
+                if complete:
+                    pending.append(complete.pop())
+                    complete.append(b"".join(reversed(pending)))
+                    pending = []
+                    for line in reversed(complete):
+                        if not line.strip():
+                            continue
+                        yield line
+                        lines += 1
+                        if lines >= max_lines:
+                            return
+                pending.append(head)
+            # 上限で止めたときの残りは行の途中なので返さない。
+            if position == 0 and pending:
+                yield b"".join(reversed(pending))
     except OSError:
         return
 
@@ -5093,8 +5116,23 @@ def current_model(name, exact, agent):
     return logged or (agent["model"] if agent else "")
 
 
+class SessionListError(RuntimeError):
+    """tmux からセッション一覧を取得できなかった。0件とは区別する。"""
+
+
+def _tmux_server_absent(stderr):
+    """tmux サーバーが動いていない（＝セッションが0件）ときのエラーか。"""
+    return "no server running" in stderr or (
+        "error connecting to" in stderr
+        and ("No such file" in stderr or "Connection refused" in stderr)
+    )
+
+
 def load_managed_sessions(persist=True):
-    """ランチャーが作成した tmux セッションの一覧を返す。"""
+    """ランチャーが作成した tmux セッションの一覧を返す。
+
+    取得に失敗したときは空の一覧にせず SessionListError を送出する。
+    """
     try:
         result = tmux_run(
             "list-panes",
@@ -5103,7 +5141,9 @@ def load_managed_sessions(persist=True):
             "#{session_name}\t#{pane_id}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_tty}",
         )
         if result.returncode != 0:
-            return []
+            if _tmux_server_absent(result.stderr):
+                return []
+            raise SessionListError(result.stderr.strip() or "tmux がエラーを返しました")
         sessions = []
         seen = set()
         for line in result.stdout.splitlines():
@@ -5306,16 +5346,27 @@ def load_managed_sessions(persist=True):
                     flush=True,
                 )
         return sessions
-    except (OSError, subprocess.SubprocessError):
-        return []
+    except subprocess.TimeoutExpired as exc:
+        raise SessionListError("tmux の応答がありません") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SessionListError(str(exc)) from exc
 
 
 def fill_session_cache():
     while True:
         with SESSION_CACHE_LOCK:
             generation = SESSION_CACHE["generation"]
+        error = ""
         try:
             items = load_managed_sessions()
+        except SessionListError as exc:
+            items = None
+            error = str(exc)
+            print(
+                f"[sessions] 一覧を取得できませんでした: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
         except Exception:
             # loading を握ったまま死ぬと以降の更新が止まるので必ず戻す。
             with SESSION_CACHE_LOCK:
@@ -5326,7 +5377,10 @@ def fill_session_cache():
                 # 読み込み中に起動/終了があった。tmux を見る前の古い一覧を
                 # 確定させると起動直後の /terminal が 404 になるので読み直す。
                 continue
-            SESSION_CACHE["items"] = items
+            # 失敗したときは前回の一覧を残す。空にすると全セッションが消えて見える。
+            if items is not None:
+                SESSION_CACHE["items"] = items
+            SESSION_CACHE["error"] = error
             SESSION_CACHE["loaded"] = True
             SESSION_CACHE["expires"] = time.time() + SESSION_CACHE_TTL
             SESSION_CACHE["loading"] = False
@@ -5334,14 +5388,19 @@ def fill_session_cache():
 
 
 def managed_sessions():
-    """セッション一覧を返す。期限切れでも古い値を即返し、更新は裏で回す。
+    return session_list()[0]
 
+
+def session_list():
+    """(セッション一覧, 取得に失敗したときの説明) を返す。
+
+    期限切れでも古い値を即返し、更新は裏で回す。
     1秒間隔のポーリングと重い再構築がぶつかると画面が固まるため、
     リクエストは待たせない。
     """
     with SESSION_CACHE_LOCK:
         if SESSION_CACHE["expires"] > time.time():
-            return SESSION_CACHE["items"]
+            return SESSION_CACHE["items"], SESSION_CACHE["error"]
         loaded = SESSION_CACHE["loaded"]
         start = not SESSION_CACHE["loading"]
         if start:
@@ -5351,7 +5410,7 @@ def managed_sessions():
         if start:
             threading.Thread(target=fill_session_cache, daemon=True).start()
         with SESSION_CACHE_LOCK:
-            return SESSION_CACHE["items"]
+            return SESSION_CACHE["items"], SESSION_CACHE["error"]
     if start:
         fill_session_cache()
     else:
@@ -5363,7 +5422,10 @@ def managed_sessions():
                     break
             time.sleep(0.05)
     with SESSION_CACHE_LOCK:
-        return SESSION_CACHE["items"]
+        error = SESSION_CACHE["error"]
+        if not SESSION_CACHE["loaded"] and not error:
+            error = "セッション一覧の取得が終わっていません"
+        return SESSION_CACHE["items"], error
 
 
 def invalidate_session_cache():
@@ -5377,7 +5439,16 @@ def invalidate_session_cache():
 
 def register_live_sessions_for_restore():
     """サーバー起動時に、既存 tmux セッションを復元レジストリへ合流する。"""
-    sessions = load_managed_sessions(persist=False)
+    try:
+        sessions = load_managed_sessions(persist=False)
+    except SessionListError as exc:
+        # 合流できなくても、保存済みセッションの復元は続ける。
+        print(
+            f"[registry] 起動中の一覧を取得できませんでした: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 0
     registered = 0
     for item in sessions:
         if _restorable_session(item):
@@ -6129,9 +6200,12 @@ def save_handoff(item):
     os.makedirs(session_dir, mode=0o700, exist_ok=True)
     filename = f"{time.strftime('%Y%m%d-%H%M%S')}-handoff-{uuid.uuid4().hex[:8]}.md"
     path = os.path.join(session_dir, filename)
-    transcript = session_transcript(
-        item.get("log_path", ""), item["tool"], item.get("history_paths") or ()
+    messages = session_messages(
+        item.get("log_path", ""),
+        item["tool"],
+        history=item.get("history_paths") or (),
     )
+    transcript = session_transcript(messages, item["tool"])
     content = (
         "# AI セッション引き継ぎ\n\n"
         f"- 引き継ぎ元: {item['tool']}\n"
@@ -7342,9 +7416,31 @@ SIDEBAR_JS = r"""
     });
     decisionQueue.replaceChildren(heading, ...rows);
   }
-  async function refreshSidebar() {
+  // 取得を重ねない。取得中に呼ばれたら、終わった後にもう1回だけ取りに行く。
+  // 定期更新は poll を使い、前の返事がまだなら何もしない。
+  function singleFlight(load) {
+    let running = null;
+    let again = false;
+    const run = () => {
+      if (running) { again = true; return running; }
+      running = load().finally(() => {
+        running = null;
+        if (again) { again = false; return run(); }
+      });
+      return running;
+    };
+    run.poll = () => { if (!running) run(); };
+    return run;
+  }
+  // 返事が来ないままだと次の取得が始まらないので、待つ時間に上限を付ける
+  const pollFetch = url => fetch(url, {signal: AbortSignal.timeout(60000)})
+    .catch(error => {
+      throw error.name === "TimeoutError"
+        ? new Error("サーバーの応答に時間がかかっています") : error;
+    });
+  const refreshSidebar = singleFlight(async () => {
     try {
-      const response = await fetch("/api/sidebar");
+      const response = await pollFetch("/api/sidebar");
       const data = await response.json();
       if (!response.ok || !sideSessions) return;
       // サーバー再起動後は描画済みHTMLが古いので読み込み直す
@@ -7387,8 +7483,8 @@ SIDEBAR_JS = r"""
       if (focusedProject) nodes.find(node => node.dataset.project === focusedProject)
         ?.querySelector(".project-drag")?.focus({preventScroll: true});
     } catch (error) { /* サイドバーは更新失敗しても本体に影響させない */ }
-  }
-  setInterval(refreshSidebar, 5000);
+  });
+  setInterval(refreshSidebar.poll, 5000);
   if (decisionQueue) refreshSidebar();
   // 最新Releaseがある場合だけ更新ボタンを表示する。
   const updateButton = document.getElementById("app-update");
@@ -9706,13 +9802,13 @@ TERMINAL_PAGE = r"""<!doctype html>
       loadChat();
     }} catch (error) {{ status.textContent = error.message; }}
   }}
-  async function loadChat() {{
+  const loadChat = singleFlight(async () => {{
     if (globalSearchLanding && lastMessages) return;
     try {{
       const transcriptUrl = "/api/sessions/" + encodeURIComponent(session) + "/transcript"
         + (globalSearchLanding
           ? "?search=" + encodeURIComponent(initialConversationSearch) : "");
-      const response = await fetch(transcriptUrl);
+      const response = await pollFetch(transcriptUrl);
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "会話履歴を取得できませんでした");
       serverMessages = data.messages || [];
@@ -9757,7 +9853,7 @@ TERMINAL_PAGE = r"""<!doctype html>
         chat.replaceChildren(failed);
       }}
     }}
-  }}
+  }});
   // セッション中に作成したPR・issueのリンクバー（ヘッダー直下）
   const artifactsBar = document.getElementById("artifacts");
   function renderArtifacts(items) {{
@@ -9935,10 +10031,10 @@ TERMINAL_PAGE = r"""<!doctype html>
     if (document.body.classList.contains("readonly")) return;
     await uploadFiles(files);
   }});
-  async function refresh() {{
+  const refresh = singleFlight(async () => {{
     if (showingHistory) return;
     try {{
-      const response = await fetch("/api/sessions/" + encodeURIComponent(session) + "/screen");
+      const response = await pollFetch("/api/sessions/" + encodeURIComponent(session) + "/screen");
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "取得に失敗しました");
       if (data.output !== lastOutput) {{
@@ -9948,7 +10044,7 @@ TERMINAL_PAGE = r"""<!doctype html>
       }}
       if (Date.now() >= statusMessageUntil) status.textContent = "接続中";
     }} catch (error) {{ status.textContent = error.message; }}
-  }}
+  }});
   const menuToggle = document.getElementById("menu-toggle");
   const headerActions = document.getElementById("header-actions");
   menuToggle.addEventListener("click", () => headerActions.classList.toggle("open"));
@@ -10002,7 +10098,7 @@ TERMINAL_PAGE = r"""<!doctype html>
           if (!pendingMessages.length || Date.now() > boostUntil) {{
             stopPendingTimer(); return;
           }}
-          loadChat();
+          loadChat.poll();
         }}, 300);
         loadChat();
       }}
@@ -10111,7 +10207,7 @@ TERMINAL_PAGE = r"""<!doctype html>
     await uploadFiles(images);
   }});
   if (initialConversationSearch) openConversationSearch(initialConversationSearch);
-  loadChat(); setInterval(() => showingHistory ? loadChat() : refresh(), 1000);
+  loadChat(); setInterval(() => showingHistory ? loadChat.poll() : refresh.poll(), 1000);
   if (!document.body.classList.contains("readonly")) input.focus();
 </script></body></html>"""
 
@@ -10506,6 +10602,22 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"error": message}, 502)
 
     def do_GET(self):
+        started = time.monotonic()
+        try:
+            self._handle_get()
+        finally:
+            elapsed = time.monotonic() - started
+            path = urllib.parse.urlparse(self.path).path
+            if elapsed > SLOW_REQUEST_SECONDS and path.startswith("/api/"):
+                # 応答が止まったときの追跡用。検索語が入るクエリは残さない
+                print(
+                    f"[slow] {time.strftime('%Y-%m-%d %H:%M:%S')} {path} "
+                    f"took {elapsed:.1f}s threads={threading.active_count()}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    def _handle_get(self):
         if not client_allowed(self.client_address[0]):
             return self._deny()
         parsed = urllib.parse.urlparse(self.path)
@@ -10768,7 +10880,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._local_image(image_path)
         if parsed.path == "/api/sidebar":
             items = []
-            for entry in managed_sessions():
+            entries, list_error = session_list()
+            for entry in entries:
                 status_text, status_class = sidebar_status(entry)
                 items.append(
                     {
@@ -10795,7 +10908,11 @@ class Handler(BaseHTTPRequestHandler):
                         "decision": decision_summary(entry, status_class),
                     }
                 )
-            return self._json({"items": items, "boot": BOOT_ID})
+            body = {"items": items, "boot": BOOT_ID}
+            if list_error:
+                # items は前回の一覧。最新ではないことを呼び出し側へ伝える。
+                body["list_error"] = list_error
+            return self._json(body)
         links_match = re.fullmatch(
             r"/api/sessions/(agent-[A-Za-z0-9_.-]+)/links", parsed.path
         )
@@ -10832,7 +10949,6 @@ class Handler(BaseHTTPRequestHandler):
             cwd = item.get("cwd", "") if item else ""
             if not cwd:
                 return self._json({"error": "セッションが見つかりません"}, 404)
-            started = time.monotonic()
             try:
                 return self._json(session_directory_diff(item))
             except ValueError as exc:
@@ -10845,15 +10961,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "Git差分の取得がタイムアウトしました"}, 504)
             except Exception as exc:
                 return self._json({"error": str(exc)}, 500)
-            finally:
-                elapsed = time.monotonic() - started
-                if elapsed > 10:
-                    # 無限スピナー問題の追跡用。通常は数秒で返るので遅い時だけ残す
-                    print(
-                        f"[diff] {session} took {elapsed:.1f}s",
-                        file=sys.stderr,
-                        flush=True,
-                    )
         if parsed.path.startswith("/uploads/"):
             return self._upload_file(parsed.path)
         match = re.fullmatch(
@@ -10902,6 +11009,9 @@ class Handler(BaseHTTPRequestHandler):
                     transcript_query = urllib.parse.parse_qs(parsed.query).get(
                         "search", [""]
                     )[0][:200]
+                    latest_messages = session_messages(
+                        item["log_path"], item["tool"], history=history_paths
+                    )
                     messages = (
                         session_messages_around_matches(
                             item["log_path"],
@@ -10910,9 +11020,7 @@ class Handler(BaseHTTPRequestHandler):
                             history_paths,
                         )
                         if transcript_query
-                        else session_messages(
-                            item["log_path"], item["tool"], history=history_paths
-                        )
+                        else latest_messages
                     )
                     return self._json(
                         {
@@ -10927,9 +11035,7 @@ class Handler(BaseHTTPRequestHandler):
                             "activity": session_activity(
                                 session, item["log_path"], item["tool"]
                             ),
-                            "output": session_transcript(
-                                item["log_path"], item["tool"], history_paths
-                            ),
+                            "output": session_transcript(latest_messages, item["tool"]),
                             "artifacts": session_artifacts(
                                 item["log_path"], item["tool"]
                             ),
