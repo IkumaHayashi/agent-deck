@@ -1271,10 +1271,15 @@ def keep_temp_image(resolved, data):
     同じパスは1つの控えを上書きし、90日たったものは cleanup_uploads が消す。
     """
     dest = kept_image_path(resolved)
-    if not dest or len(data) > MAX_KEPT_IMAGE_BYTES:
+    if not dest:
         return
     partial = f"{dest}.{uuid.uuid4().hex}.part"
     try:
+        if len(data) > MAX_KEPT_IMAGE_BYTES:
+            # 写せない大きさに差し替わったら、前の画像の控えを見せない
+            if os.path.exists(dest):
+                os.unlink(dest)
+            return
         if os.path.exists(dest):
             with open(dest, "rb") as kept:
                 if kept.read() == data:
@@ -8895,7 +8900,8 @@ TERMINAL_PAGE = r"""<!doctype html>
     if (!/\.(?:png|jpe?g|gif|webp)/i.test(text)) return found;
     const scan = part => {{
       const plain = part.replace(/\]\(https?:\/\/[^)\s]+\)/g, " ")
-        .replace(/:\/\/[^\s`<>"'「」『』（）【】、。，]*/g, " ")
+        // 全角は / や = の直後だけ URL の続きとみなす（URL のあとの地の文は残す）
+        .replace(/:\/\/(?:[A-Za-z0-9\-._~:\/?#\[\]@!$&()*+,;=%]*[\/=_\-](?=[^\x00-\x7f])[^\s`<>"'「」『』（）【】、。，→]*|[A-Za-z0-9\-._~:\/?#\[\]@!$&()*+,;=%]*)/g, " ")
         .replace(/\*\*([^*\n]+)\*\*/g, " $1 ");
       const pattern = /(^|[^A-Za-z0-9_.\/~\-%@#$&=+\\…}}>)\]*])(~?\/(?!\/)[^\s`"'<>|*?:,，、。：；「」『』（）【】→]{{0,1000}}?\.(?:png|jpe?g|gif|webp))(?![A-Za-z0-9_\/\-]|\.[A-Za-z0-9_])/gi;
       for (const match of plain.matchAll(pattern)) found.push(match[2]);
@@ -8951,7 +8957,7 @@ TERMINAL_PAGE = r"""<!doctype html>
       return range.getBoundingClientRect();
     }};
     const anchor = followChat ? null : Array.from(
-      chat.querySelectorAll(".bubble > *, .bubble li, .bubble blockquote > *")
+      chat.querySelectorAll(".bubble > *, .bubble li, .bubble blockquote > *, .bubble .image-card")
     ).find(item => !item.matches("ul, ol, .inline-images") && rectOf(item).bottom > top + 1);
     const height = chat.scrollHeight, before = anchor ? rectOf(anchor).top : 0;
     chat.style.overflowAnchor = "none";
@@ -8978,7 +8984,12 @@ TERMINAL_PAGE = r"""<!doctype html>
         item.slot.insertBefore(card, later ? later.card : item.slot.querySelector(".inline-images-more"));
       }});
     }}, {{once: true}});
-    img.addEventListener("error", () => {{ item.state = "broken"; }}, {{once: true}});
+    // 書き込みの途中や通信の乱れかもしれないので、2回までは間を空けて読み直す
+    img.addEventListener("error", () => {{
+      item.failures = (item.failures || 0) + 1;
+      item.state = item.failures < 3 ? "missing" : "broken";
+      scheduleInlineImageCheck(item.group);
+    }}, {{once: true}});
   }}
   function updateInlineImageButton(slot, group) {{
     const held = group.items.filter(item => item.slot === slot && item.state === "held");
@@ -8992,6 +9003,13 @@ TERMINAL_PAGE = r"""<!doctype html>
       button.remove(); held.forEach(showInlineImage);
     }};
     if (!current) slot.append(button);
+  }}
+  function scheduleInlineImageCheck(group) {{
+    // これから作られる画像もあるので、見えている間は間を空けて確かめ直す
+    clearTimeout(group.timer);
+    if (group.items.some(item => item.state === "missing")) group.timer = setTimeout(() => {{
+      if (group.slots.some(slot => slot.isConnected && slot.inlineImageVisible)) checkInlineImages(group);
+    }}, INLINE_IMAGE_RETRY_MS + 100);
   }}
   async function checkInlineImages(group) {{
     const waiting = group.items.filter(item => item.state === "missing");
@@ -9014,12 +9032,7 @@ TERMINAL_PAGE = r"""<!doctype html>
         for (const slot of group.slots) updateInlineImageButton(slot, group);
       }});
     }} catch (error) {{ /* 確かめられないときは文字だけの表示のままにする */ }}
-    group.checking = false;
-    // これから作られる画像もあるので、見えている間は間を空けて確かめ直す
-    clearTimeout(group.timer);
-    if (group.items.some(item => item.state === "missing")) group.timer = setTimeout(() => {{
-      if (group.slots.some(slot => slot.isConnected && slot.inlineImageVisible)) checkInlineImages(group);
-    }}, INLINE_IMAGE_RETRY_MS + 100);
+    group.checking = false; scheduleInlineImageCheck(group);
   }}
   function attachInlineImages(text, images) {{
     // 専用行のカードと同じパスや、2回目以降の同じパスは出さない。
@@ -9037,8 +9050,9 @@ TERMINAL_PAGE = r"""<!doctype html>
       for (const place of places) {{
         const slot = document.createElement("div"); slot.className = "inline-images";
         slot.inlineImageGroup = group; group.slots.push(slot);
+        const context = imageContext(place.text);
         for (const path of place.paths) group.items.push({{
-          path, slot, group, context: imageContext(place.text), state: "missing", card: null
+          path, slot, group, context, state: "missing", card: null
         }});
       }}
     }}

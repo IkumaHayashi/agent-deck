@@ -1665,6 +1665,20 @@ class FrontendTemplateTest(unittest.TestCase):
                 self.assertEqual((200, data), self.serve_local_image(image))
                 self.assertEqual(1, len(os.listdir(kept_dir)))
 
+    def test_old_copy_is_dropped_when_source_becomes_too_large(self):
+        with tempfile.TemporaryDirectory() as root:
+            image = os.path.join(root, "a.png")
+            with (
+                mock.patch.object(server, "UPLOAD_DIR", os.path.join(root, "up")),
+                mock.patch.object(server, "MAX_KEPT_IMAGE_BYTES", 20),
+            ):
+                for body in (b"small", b"larger-than-limit"):
+                    with open(image, "wb") as output:
+                        output.write(b"\x89PNG\r\n\x1a\n" + body)
+                    self.assertEqual(200, self.serve_local_image(image)[0])
+                os.unlink(image)
+                self.assertEqual(404, self.serve_local_image(image)[0])
+
     def test_checking_images_does_not_copy_them(self):
         with tempfile.TemporaryDirectory() as root:
             image, uploads = os.path.join(root, "a.png"), os.path.join(root, "up")
@@ -1707,6 +1721,8 @@ class FrontendTemplateTest(unittest.TestCase):
             "`open /demo/a.png`": ["/demo/a.png"],
             "`/demo/a.png /demo/b.png`": ["/demo/a.png", "/demo/b.png"],
             "https://example.com/demo/a.png": [],
+            "https://example.com/b.png→/demo/a.png": ["/demo/a.png"],
+            "https://example.comと/demo/a.png を比較": ["/demo/a.png"],
             "https://example.com/あ/demo/a.png": [],
             "[図](https://example.com/demo/a.png)": [],
             "[図](https://example.com/b.png)と/demo/a.pngを比較": ["/demo/a.png"],
