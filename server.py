@@ -2482,6 +2482,36 @@ def sidebar_status(item):
     return "返事待ち", "wait"
 
 
+# 直近に判定できた状態と「決めること」。一覧を取得できない間はこれを使う
+LAST_SIDEBAR_STATES = {}
+
+
+def sidebar_states(items, list_error=""):
+    """{セッション名: (状態ラベル, cssクラス, 決めること)} を返す。
+
+    一覧を取得できないときは tmux に聞き直さない。応答しない tmux を
+    セッションの数だけ待つと、前回の一覧も失敗の知らせも届かなくなる。
+    """
+    if list_error:
+        return {
+            item["name"]: LAST_SIDEBAR_STATES.get(
+                item["name"], ("状態不明", "blocked", "")
+            )
+            for item in items
+        }
+    states = {}
+    for item in items:
+        text, status_class = sidebar_status(item)
+        states[item["name"]] = (
+            text,
+            status_class,
+            decision_summary(item, status_class),
+        )
+    LAST_SIDEBAR_STATES.clear()
+    LAST_SIDEBAR_STATES.update(states)
+    return states
+
+
 def session_transcript(messages, tool):
     labels = {"user": "あなた", "assistant": tool, "tool": "ツール"}
     return "\n\n".join(
@@ -2538,8 +2568,12 @@ def _lines_reverse(path, max_lines, max_bytes):
                         if lines >= max_lines:
                             return
                 pending.append(head)
-            # 上限で止めたときの残りは行の途中なので返さない。
-            if position == 0 and pending:
+            if position > 0:
+                # 上限で止めた。残りが行の途中なら返さない。
+                source.seek(position - 1)
+                if source.read(1) != b"\n":
+                    return
+            if pending:
                 yield b"".join(reversed(pending))
     except OSError:
         return
@@ -5763,8 +5797,11 @@ def build_sidebar(active, language="ja"):
     )
     sidebar += '<div id="side-sessions">'
     sessions = managed_sessions()
+    list_error = SESSION_CACHE["error"]
     # 状態判定はログやtmuxを読むので、セッションごとに1回だけ行う。
-    status = {item["name"]: sidebar_status(item) for item in sessions}
+    status = {
+        name: state[:2] for name, state in sidebar_states(sessions, list_error).items()
+    }
     groups, later = sidebar_project_groups(sessions)
     for root, items in groups:
         name = os.path.basename(root) or root
@@ -7432,16 +7469,21 @@ SIDEBAR_JS = r"""
     run.poll = () => { if (!running) run(); };
     return run;
   }
-  // 返事が来ないままだと次の取得が始まらないので、待つ時間に上限を付ける
-  const pollFetch = url => fetch(url, {signal: AbortSignal.timeout(60000)})
-    .catch(error => {
-      throw error.name === "TimeoutError"
-        ? new Error("サーバーの応答に時間がかかっています") : error;
-    });
+  // 返事が来ないままだと次の取得が始まらないので、本文を読み終えるまでの時間に上限を付ける
+  async function pollJson(url) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 60000);
+    try {
+      const response = await fetch(url, {signal: controller.signal});
+      return {response, data: await response.json()};
+    } catch (error) {
+      throw timedOut ? new Error("サーバーの応答に時間がかかっています") : error;
+    } finally { clearTimeout(timer); }
+  }
   const refreshSidebar = singleFlight(async () => {
     try {
-      const response = await pollFetch("/api/sidebar");
-      const data = await response.json();
+      const {response, data} = await pollJson("/api/sidebar");
       if (!response.ok || !sideSessions) return;
       // サーバー再起動後は描画済みHTMLが古いので読み込み直す
       if (data.boot && data.boot !== bootId) {
@@ -9808,8 +9850,7 @@ TERMINAL_PAGE = r"""<!doctype html>
       const transcriptUrl = "/api/sessions/" + encodeURIComponent(session) + "/transcript"
         + (globalSearchLanding
           ? "?search=" + encodeURIComponent(initialConversationSearch) : "");
-      const response = await pollFetch(transcriptUrl);
-      const data = await response.json();
+      const {{response, data}} = await pollJson(transcriptUrl);
       if (!response.ok) throw new Error(data.error || "会話履歴を取得できませんでした");
       serverMessages = data.messages || [];
       if (data.boot && data.boot !== bootId) {{ location.reload(); return; }}
@@ -10034,8 +10075,7 @@ TERMINAL_PAGE = r"""<!doctype html>
   const refresh = singleFlight(async () => {{
     if (showingHistory) return;
     try {{
-      const response = await pollFetch("/api/sessions/" + encodeURIComponent(session) + "/screen");
-      const data = await response.json();
+      const {{response, data}} = await pollJson("/api/sessions/" + encodeURIComponent(session) + "/screen");
       if (!response.ok) throw new Error(data.error || "取得に失敗しました");
       if (data.output !== lastOutput) {{
         const firstLoad = !lastOutput;
@@ -10881,8 +10921,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/sidebar":
             items = []
             entries, list_error = session_list()
+            states = sidebar_states(entries, list_error)
             for entry in entries:
-                status_text, status_class = sidebar_status(entry)
+                status_text, status_class, decision = states[entry["name"]]
                 items.append(
                     {
                         "name": entry["name"],
@@ -10905,7 +10946,7 @@ class Handler(BaseHTTPRequestHandler):
                         "position": session_position(entry),
                         "github_item": entry.get("github_item", {}),
                         "artifacts": entry.get("artifacts", []),
-                        "decision": decision_summary(entry, status_class),
+                        "decision": decision,
                     }
                 )
             body = {"items": items, "boot": BOOT_ID}
@@ -11233,7 +11274,17 @@ class Handler(BaseHTTPRequestHandler):
         )
         if match:
             session, action = match.groups()
-            if not valid_session(session):
+            known = valid_session(session)
+            if SESSION_CACHE["error"]:
+                # 前回の一覧の会話IDや作業場所は古いかもしれない。それを使って
+                # 再起動や終了をすると、別の会話や作業ツリーを操作しうる。
+                return self._json(
+                    {
+                        "error": "セッション一覧を取得できないため操作できません。少し待ってからやり直してください"
+                    },
+                    503,
+                )
+            if not known:
                 return self._json({"error": "セッションが見つかりません"}, 404)
             try:
                 if action == "input":

@@ -420,6 +420,48 @@ class SessionCacheTest(unittest.TestCase):
             self.assertEqual([], body["items"])
             self.assertEqual(error, body.get("list_error", ""))
 
+    def test_failed_list_uses_last_states_without_asking_tmux(self):
+        items = [{"name": "agent-a"}, {"name": "agent-new"}]
+        with (
+            mock.patch.dict(server.LAST_SIDEBAR_STATES, clear=True),
+            mock.patch.object(
+                server, "sidebar_status", return_value=("選択待ち", "ask")
+            ) as status,
+            mock.patch.object(
+                server, "decision_summary", return_value="どちらにする？"
+            ) as decision,
+        ):
+            server.sidebar_states(items[:1])
+            states = server.sidebar_states(items, "tmux の応答がありません")
+        status.assert_called_once()
+        decision.assert_called_once()
+        self.assertEqual(("選択待ち", "ask", "どちらにする？"), states["agent-a"])
+        self.assertEqual("状態不明", states["agent-new"][0])
+
+    def test_session_actions_are_refused_while_list_is_unavailable(self):
+        for action in ("restart", "kill", "handoff", "model", "input"):
+            handler = object.__new__(server.Handler)
+            handler.client_address = ("127.0.0.1", 12345)
+            handler.headers = {"Content-Length": "0"}
+            handler.rfile = io.BytesIO()
+            handler.path = f"/api/sessions/agent-old/{action}"
+            server.SESSION_CACHE.update(
+                {
+                    "expires": float("inf"),
+                    "items": [{"name": "agent-old"}],
+                    "loaded": True,
+                    "error": "tmux の応答がありません",
+                }
+            )
+            with (
+                self.subTest(action=action),
+                mock.patch.object(server, "tmux_run") as tmux,
+                mock.patch.object(handler, "_json") as response,
+            ):
+                handler.do_POST()
+                tmux.assert_not_called()
+                self.assertEqual(503, response.call_args.args[1])
+
 
 class ReverseLogReadTest(unittest.TestCase):
     """会話ログは末尾から、必要な分だけ読む。"""
@@ -472,6 +514,12 @@ class ReverseLogReadTest(unittest.TestCase):
         )
         self.assertLess(len(limited), 20000)
 
+    def test_byte_limit_at_line_start_keeps_the_whole_line(self):
+        line = json.dumps({"t": "x" * (65535 - len(b'{"t": ""}'))}).encode() + b"\n"
+        self.assertEqual(65536, len(line))
+        self.write(b'{"n": 1}\n' + line)
+        self.assertEqual([json.loads(line)], self.read(max_bytes=65536))
+
     def test_session_messages_stops_reading_when_limit_is_reached(self):
         line = json.dumps(
             {
@@ -480,17 +528,24 @@ class ReverseLogReadTest(unittest.TestCase):
             }
         ).encode()
         self.write((line + b"\n") * 5000)
-        parsed = []
-        loads = json.loads
+        sizes = []
 
-        def counted(value):
-            parsed.append(1)
-            return loads(value)
+        class CountingReader(io.BufferedReader):
+            def read(self, size=-1):
+                data = super().read(size)
+                sizes.append(len(data))
+                return data
 
-        with mock.patch.object(server.json, "loads", side_effect=counted):
+        with mock.patch.object(
+            server,
+            "open",
+            create=True,
+            side_effect=lambda path, mode: CountingReader(io.FileIO(path)),
+        ):
             messages = server.session_messages(self.path, "claude", limit=300)
         self.assertEqual(300, len(messages))
-        self.assertEqual(300, len(parsed))
+        # 300件ぶん（約33万バイト）と1区切りの余りまで。全体は500万バイトを超える
+        self.assertLessEqual(sum(sizes), 300 * (len(line) + 1) + 2 * 65536)
 
     def test_transcript_reads_conversation_once(self):
         handler = object.__new__(server.Handler)
