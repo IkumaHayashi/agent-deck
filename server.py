@@ -2484,6 +2484,7 @@ def sidebar_status(item):
 
 # 直近に判定できた状態と「決めること」。一覧を取得できない間はこれを使う
 LAST_SIDEBAR_STATES = {}
+LAST_SIDEBAR_STATES_MAX = 500
 
 
 def sidebar_states(items, list_error=""):
@@ -2512,7 +2513,10 @@ def sidebar_states(items, list_error=""):
             for item in items
         }, list_error
     # 並行する取得が判定した分を消さないよう、置き換えずに足す。
+    # 終了したセッションの分が溜まり続けないよう、古いものから捨てる。
     LAST_SIDEBAR_STATES.update(states)
+    for name in list(LAST_SIDEBAR_STATES)[:-LAST_SIDEBAR_STATES_MAX]:
+        LAST_SIDEBAR_STATES.pop(name, None)
     return states, ""
 
 
@@ -7432,12 +7436,16 @@ SIDEBAR_JS = r"""
   }
   // 判断待ち一覧（一覧ページのみ）。要対応と選択待ちを古い順に並べる。
   const decisionQueue = document.getElementById("decision-queue");
+  // 前回の状態を見て押すと、その後に届いた質問まで対応済みにしてしまう
+  function lockDecisions() {
+    decisionQueue?.querySelectorAll(".dq-done").forEach(button => { button.disabled = true; });
+  }
   function renderDecisionQueue(items, stale) {
     if (!decisionQueue) return;
     const pending = items.filter(item => item.status_class === "need" || item.status_class === "ask")
       .sort((a, b) => a.name.localeCompare(b.name));
     // 状態が分からないだけのときに「判断待ちはありません」と出さない
-    if (stale && !pending.length) return;
+    if (stale && !pending.length) { lockDecisions(); return; }
     const decisionsView = document.body.classList.contains("decisions-view");
     decisionQueue.hidden = !pending.length && !decisionsView;
     if (!pending.length) {
@@ -7487,7 +7495,6 @@ SIDEBAR_JS = r"""
         done.type = "button";
         done.className = "dq-done";
         done.textContent = "対応済み";
-        // 前回の状態を見て押すと、その後に届いた質問まで対応済みにしてしまう
         done.disabled = stale;
         done.title = done.ariaLabel = "対応済みにする（次の発言まで一覧から外す）";
         done.addEventListener("click", async () => {
@@ -7581,6 +7588,7 @@ SIDEBAR_JS = r"""
     } catch (error) {
       // サイドバーは更新失敗しても本体に影響させない
       if (listNotice) listNotice.hidden = false;
+      lockDecisions();
     }
   });
   setInterval(refreshSidebar.poll, 5000);

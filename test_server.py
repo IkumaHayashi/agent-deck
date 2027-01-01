@@ -476,6 +476,16 @@ class SessionCacheTest(unittest.TestCase):
         self.assertEqual(last["agent-0"], states["agent-0"])
         self.assertTrue(error)
 
+    def test_last_states_do_not_grow_without_limit(self):
+        with (
+            mock.patch.dict(server.LAST_SIDEBAR_STATES, clear=True),
+            mock.patch.object(server, "LAST_SIDEBAR_STATES_MAX", 2),
+            mock.patch.object(server, "sidebar_status", return_value=("完了", "done")),
+        ):
+            for name in ("agent-a", "agent-b", "agent-c"):
+                server.sidebar_states([{"name": name}])
+            self.assertEqual(["agent-b", "agent-c"], list(server.LAST_SIDEBAR_STATES))
+
     def test_initial_sidebar_shows_notice_only_on_failure(self):
         for error, expected in (("", True), ("tmux の応答がありません", False)):
             with (
