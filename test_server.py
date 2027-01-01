@@ -438,11 +438,47 @@ class SessionCacheTest(unittest.TestCase):
         self.assertEqual(("選択待ち", "ask", "どちらにする？"), states["agent-a"])
         self.assertEqual("状態不明", states["agent-new"][0])
 
+    def test_failure_during_status_check_stops_and_keeps_last_states(self):
+        items = [{"name": "agent-a"}, {"name": "agent-b"}]
+        last = {"agent-a": ("選択待ち", "ask", "どちらにする？")}
+
+        def check(item):
+            server.SESSION_CACHE["error"] = "tmux の応答がありません"
+            return "返事待ち", "wait"
+
+        with (
+            mock.patch.dict(server.LAST_SIDEBAR_STATES, last, clear=True),
+            mock.patch.object(server, "sidebar_status", side_effect=check) as status,
+        ):
+            states = server.sidebar_states(items)
+            self.assertEqual(last, server.LAST_SIDEBAR_STATES)
+        status.assert_called_once()
+        self.assertEqual(last["agent-a"], states["agent-a"])
+
+    def test_previous_list_is_only_for_display(self):
+        previous = [{"name": "agent-old"}]
+        # 失敗が確定しているときと、読み直しがまだ終わっていないとき
+        for error in (
+            "tmux の応答がありません",
+            "セッション一覧の取得が終わっていません",
+        ):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(
+                    server, "session_list", return_value=(previous, error)
+                ),
+            ):
+                self.assertEqual([], server.managed_sessions())
+                self.assertFalse(server.valid_session("agent-old"))
+
     def test_session_actions_are_refused_while_list_is_unavailable(self):
-        for action in ("restart", "kill", "handoff", "model", "input"):
+        for action in ("restart", "kill", "handoff", "model", "input", "viewed"):
             handler = object.__new__(server.Handler)
             handler.client_address = ("127.0.0.1", 12345)
-            handler.headers = {"Content-Length": "0"}
+            handler.headers = {
+                "Content-Length": "0",
+                "X-Agent-Deck-Request": "viewed",
+            }
             handler.rfile = io.BytesIO()
             handler.path = f"/api/sessions/agent-old/{action}"
             server.SESSION_CACHE.update(
@@ -689,7 +725,7 @@ class FrontendTemplateTest(unittest.TestCase):
         self.assertNotIn("language-switch", page)
 
     def test_language_switch_is_only_on_settings_page(self):
-        with mock.patch.object(server, "managed_sessions", return_value=[]):
+        with mock.patch.object(server, "session_list", return_value=([], "")):
             settings = server.render_settings(language="en")
             terminal_actions = server.build_sidebar(None, "en")
 
@@ -709,14 +745,14 @@ class FrontendTemplateTest(unittest.TestCase):
         self.assertIn('rel="noopener noreferrer"', link)
 
     def test_sidebar_footer_has_bug_report_button(self):
-        with mock.patch.object(server, "managed_sessions", return_value=[]):
+        with mock.patch.object(server, "session_list", return_value=([], "")):
             sidebar = server.build_sidebar(None, "ja")
 
         self.assertIn('id="bug-report"', sidebar)
         self.assertIn("🐛 バグを報告", sidebar)
 
     def test_sidebar_has_cross_session_conversation_search(self):
-        with mock.patch.object(server, "managed_sessions", return_value=[]):
+        with mock.patch.object(server, "session_list", return_value=([], "")):
             sidebar = server.build_sidebar(None, "ja")
 
         self.assertIn('id="global-search-input"', sidebar)
@@ -815,7 +851,7 @@ class FrontendTemplateTest(unittest.TestCase):
             "pinned": False,
         }
         with (
-            mock.patch.object(server, "managed_sessions", return_value=[item]),
+            mock.patch.object(server, "session_list", return_value=([item], "")),
             mock.patch.object(server, "sidebar_status", return_value=("完了", "done")),
         ):
             sidebar = server.build_sidebar(None, "en")
@@ -846,7 +882,7 @@ class FrontendTemplateTest(unittest.TestCase):
             },
         }
         with (
-            mock.patch.object(server, "managed_sessions", return_value=[item]),
+            mock.patch.object(server, "session_list", return_value=([item], "")),
             mock.patch.object(server, "sidebar_status", return_value=("完了", "done")),
         ):
             sidebar = server.build_sidebar(None)
@@ -4196,7 +4232,7 @@ class SessionPositionTest(unittest.TestCase):
             self._session("agent-active", pinned=False),
             self._session("agent-other", pinned=False),
         ]
-        with mock.patch.object(server, "managed_sessions", return_value=sessions):
+        with mock.patch.object(server, "session_list", return_value=(sessions, "")):
             sidebar = server.build_sidebar("agent-active")
 
         self.assertLess(
@@ -4210,7 +4246,7 @@ class SessionPositionTest(unittest.TestCase):
             self._session("agent-active"),
             self._session("agent-older"),
         ]
-        with mock.patch.object(server, "managed_sessions", return_value=sessions):
+        with mock.patch.object(server, "session_list", return_value=(sessions, "")):
             sidebar = server.build_sidebar("agent-active")
 
         self.assertLess(
@@ -4223,7 +4259,7 @@ class SessionPositionTest(unittest.TestCase):
             self._session("agent-later", position="later"),
             self._session("agent-normal", position="normal"),
         ]
-        with mock.patch.object(server, "managed_sessions", return_value=sessions):
+        with mock.patch.object(server, "session_list", return_value=(sessions, "")):
             sidebar = server.build_sidebar(None)
 
         self.assertLess(
@@ -4250,7 +4286,7 @@ class SessionPositionTest(unittest.TestCase):
             "/tmp/alpha-wt/issue-12": "/tmp/alpha",
         }
         with (
-            mock.patch.object(server, "managed_sessions", return_value=sessions),
+            mock.patch.object(server, "session_list", return_value=(sessions, "")),
             mock.patch.object(server, "REPO_LABEL_CACHE", dict(roots)),
         ):
             sidebar = server.build_sidebar("agent-a2")
@@ -4272,7 +4308,7 @@ class SessionPositionTest(unittest.TestCase):
             self._session("agent-alpha", cwd="/tmp/alpha"),
             self._session("agent-later", position="later", cwd="/tmp/beta"),
         ]
-        with mock.patch.object(server, "managed_sessions", return_value=sessions):
+        with mock.patch.object(server, "session_list", return_value=(sessions, "")):
             sidebar = server.build_sidebar(None)
 
         self.assertEqual(1, sidebar.count('class="project-drag" draggable="true"'))
@@ -4285,7 +4321,7 @@ class SessionPositionTest(unittest.TestCase):
         for sessions in ([beta, alpha], [alpha, beta]):
             with self.subTest(sessions=[item["name"] for item in sessions]):
                 with mock.patch.object(
-                    server, "managed_sessions", return_value=sessions
+                    server, "session_list", return_value=(sessions, "")
                 ):
                     sidebar = server.build_sidebar(None)
                 self.assertLess(

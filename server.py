@@ -2507,6 +2507,9 @@ def sidebar_states(items, list_error=""):
             status_class,
             decision_summary(item, status_class),
         )
+        if SESSION_CACHE["error"]:
+            # 判定中に tmux が応答しなくなった。残りを待たず、失敗中の判定も残さない。
+            return sidebar_states(items, SESSION_CACHE["error"])
     LAST_SIDEBAR_STATES.clear()
     LAST_SIDEBAR_STATES.update(states)
     return states
@@ -5422,7 +5425,13 @@ def fill_session_cache():
 
 
 def managed_sessions():
-    return session_list()[0]
+    """操作や検証に使うセッション一覧。取得に失敗している間は空を返す。
+
+    前回の一覧の会話IDや作業場所は古いかもしれず、それで再起動や終了をすると
+    別の会話や作業ツリーを操作しうる。前回の一覧が要る表示側は session_list を使う。
+    """
+    items, error = session_list()
+    return [] if error else items
 
 
 def session_list():
@@ -5489,6 +5498,18 @@ def register_live_sessions_for_restore():
             upsert_registered_session(item)
             registered += 1
     return registered
+
+
+def session_missing():
+    """対象のセッションが無いときの (説明, HTTPステータス)。"""
+    with SESSION_CACHE_LOCK:
+        unavailable = SESSION_CACHE["error"] or not SESSION_CACHE["loaded"]
+    if unavailable:
+        return (
+            "セッション一覧を取得できません。少し待ってからやり直してください",
+            503,
+        )
+    return "セッションが見つかりません", 404
 
 
 def valid_session(name):
@@ -5796,8 +5817,7 @@ def build_sidebar(active, language="ja"):
         f"{translate('要対応のみ表示', language)}</label>"
     )
     sidebar += '<div id="side-sessions">'
-    sessions = managed_sessions()
-    list_error = SESSION_CACHE["error"]
+    sessions, list_error = session_list()
     # 状態判定はログやtmuxを読むので、セッションごとに1回だけ行う。
     status = {
         name: state[:2] for name, state in sidebar_states(sessions, list_error).items()
@@ -6628,6 +6648,7 @@ SIDEBAR_CSS = r"""
   body:not(.decisions-view) #decision-queue a.dq-open::after { content: "›";
     font-size: 1.1rem; line-height: 1; }
   body:not(.decisions-view) #decision-queue .dq-row { display: none; }
+  #list-notice { margin: 0 0 8px; color: #d29922; font-size: 12px; }
   aside .filter-toggle { display: flex; align-items: center; gap: 6px; margin: 2px 0 8px;
     color: #8b949e; font-size: .85rem; cursor: pointer; user-select: none; }
   aside .filter-toggle input { accent-color: #f85149; }
@@ -6949,6 +6970,12 @@ SIDEBAR_JS = r"""
   });
   // サイドバーのセッション一覧を定期更新する（状態バッジと最終メッセージ）
   const sideSessions = document.getElementById("side-sessions");
+  // 一覧を取得できず、前回の状態を出している間の知らせ
+  const listNotice = document.createElement("p");
+  listNotice.id = "list-notice"; listNotice.hidden = true;
+  listNotice.setAttribute("role", "status");
+  listNotice.textContent = "セッション一覧を取得できません。前回の状態を表示しています";
+  sideSessions?.before(listNotice);
   const positionOrder = {top: 0, normal: 1, later: 2};
   const positionMeta = {
     top: {icon: "📌", label: "先頭に固定"},
@@ -7491,7 +7518,9 @@ SIDEBAR_JS = r"""
         location.reload();
         return;
       }
-      renderDecisionQueue(data.items);
+      listNotice.hidden = !data.list_error;
+      // 一度も取得できていないときに「判断待ちはありません」と出さない
+      if (data.items.length || !data.list_error) renderDecisionQueue(data.items);
       // メニュー操作中とドラッグ中はカードを差し替えない。
       if (!positionMenu.hidden || projectDragPending || draggedProject) return;
       // 手動配置だけを優先し、各グループ内ではAPIの順序を保つ。
@@ -10562,6 +10591,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _session_missing(self):
+        error, status = session_missing()
+        return self._json({"error": error}, status)
+
     def _json(self, body, status=200):
         language = self._language()
         if isinstance(body, dict):
@@ -10761,12 +10794,13 @@ class Handler(BaseHTTPRequestHandler):
             initial_search = terminal_qs.get("search", [""])[0][:200]
             diff_open = "always" if terminal_qs.get("review") == ["1"] else DIFF_OPEN
             if not valid_session(session):
-                message = translate("セッションが見つかりません", language)
+                error, status = session_missing()
+                message = translate(error, language)
                 return self._page(
                     render(
                         f'<div class="msg err">❌ {message}</div>', language=language
                     ),
-                    404,
+                    status,
                 )
             item = next(item for item in managed_sessions() if item["name"] == session)
             model = model_label(item.get("model", ""), item["tool"])
@@ -10967,7 +11001,7 @@ class Handler(BaseHTTPRequestHandler):
                 None,
             )
             if not item:
-                return self._json({"error": "セッションが見つかりません"}, 404)
+                return self._session_missing()
             try:
                 return self._json({"items": session_pr_links(item)})
             except (
@@ -10989,7 +11023,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             cwd = item.get("cwd", "") if item else ""
             if not cwd:
-                return self._json({"error": "セッションが見つかりません"}, 404)
+                return self._session_missing()
             try:
                 return self._json(session_directory_diff(item))
             except ValueError as exc:
@@ -11014,7 +11048,7 @@ class Handler(BaseHTTPRequestHandler):
                 None,
             )
             if not item:
-                return self._json({"error": "セッションが見つかりません"}, 404)
+                return self._session_missing()
             try:
                 if view == "transcript":
                     cli_update = session_update_status(session, item["tool"])
@@ -11189,7 +11223,7 @@ class Handler(BaseHTTPRequestHandler):
         if image_match:
             session = image_match.group(1)
             if not valid_session(session):
-                return self._json({"error": "セッションが見つかりません"}, 404)
+                return self._session_missing()
             try:
                 path = save_uploaded_image(
                     body, self.headers.get("Content-Type", ""), session
@@ -11220,7 +11254,7 @@ class Handler(BaseHTTPRequestHandler):
                 None,
             )
             if not item:
-                return self._json({"error": "セッションが見つかりません"}, 404)
+                return self._session_missing()
             viewed = qs.get("viewed", [""])[0]
             if viewed not in {"0", "1"}:
                 return self._json({"error": "Viewedの指定が不正です"}, 400)
@@ -11274,18 +11308,8 @@ class Handler(BaseHTTPRequestHandler):
         )
         if match:
             session, action = match.groups()
-            known = valid_session(session)
-            if SESSION_CACHE["error"]:
-                # 前回の一覧の会話IDや作業場所は古いかもしれない。それを使って
-                # 再起動や終了をすると、別の会話や作業ツリーを操作しうる。
-                return self._json(
-                    {
-                        "error": "セッション一覧を取得できないため操作できません。少し待ってからやり直してください"
-                    },
-                    503,
-                )
-            if not known:
-                return self._json({"error": "セッションが見つかりません"}, 404)
+            if not valid_session(session):
+                return self._session_missing()
             try:
                 if action == "input":
                     value = qs.get("text", [""])[0]
@@ -11573,7 +11597,7 @@ class Handler(BaseHTTPRequestHandler):
     def _receive_file(self, session, length):
         """添付ファイルを受け取り、保存先パスを返す。session が launch なら起動前の添付。"""
         if session != "launch" and not valid_session(session):
-            return self._json({"error": "セッションが見つかりません"}, 404)
+            return self._session_missing()
         if length > MAX_FILE_UPLOAD_BYTES:
             # 本文を読まずに返すので、同じ接続は使い回させない
             self.close_connection = True
